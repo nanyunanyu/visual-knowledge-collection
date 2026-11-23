@@ -17,7 +17,6 @@ from threading import Event
 from typing import Any, Literal
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
-from urllib.robotparser import RobotFileParser
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -40,7 +39,6 @@ XML_TYPES = {"application/xml", "text/xml"}
 IMAGE_TYPES = {"image/jpeg", "image/png"}
 SUPPORTED_ADAPTERS = {"html_images", "json_list", "sitemap"}
 PRIORITY_SUBJECTS = ("农学", "建筑与工程", "基础医学", "生物学", "化学", "临床医学", "计算机科学", "诊断与检验医学", "能源与动力", "地理学", "数学", "机械工程", "音乐", "社会学", "心理学")
-USER_AGENT = "VisualKnowledgeCollector"
 REGISTERED_GALLERY_SKIP_REASON = """
     CASE
         WHEN s.deleted_at!='' OR g.state='alias' THEN '该图库已停用或合并'
@@ -109,6 +107,7 @@ def init_db(db: sqlite3.Connection) -> None:
         ("gallery_jobs", "empty_rounds", "INTEGER NOT NULL DEFAULT 0"),
         ("gallery_jobs", "round_had_candidate", "INTEGER NOT NULL DEFAULT 0"),
         ("gallery_jobs", "search_page", "TEXT NOT NULL DEFAULT ''"),
+        ("gallery_jobs", "retry_only", "INTEGER NOT NULL DEFAULT 0"),
         ("gallery_sources", "topic", "TEXT NOT NULL DEFAULT ''"),
     ):
         if column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
@@ -435,47 +434,20 @@ class PublicSession:
     def __init__(self, batch_id: str, stop: Event):
         self.batch_id = batch_id
         self.stop = stop
-        self.robots: dict[str, RobotFileParser] = {}
         self.last_request = 0.0
 
     def check_running(self):
         _check_running(self.batch_id, self.stop)
 
-    def _fetch(self, url, scope, limit):
+    def fetch(self, url: str, scope: set[str], limit: int = 3_000_000):
+        if _host(url) not in scope:
+            raise ValueError("网址超出图库适配器允许范围")
         wait = INTERVAL_SECONDS - (time.monotonic() - self.last_request)
         if wait > 0 and self.stop.wait(wait):
             raise Interrupted()
         self.check_running()
         self.last_request = time.monotonic()
         return core._bounded_fetch(url, scope, limit, policy="strict", public_only=True)
-
-    def fetch(self, url: str, scope: set[str], limit: int = 3_000_000):
-        if _host(url) not in scope:
-            raise ValueError("网址超出图库适配器允许范围")
-
-        def check_robots(target: str):
-            parts = urlsplit(target)
-            origin = f"{parts.scheme}://{parts.netloc}"
-            if origin not in self.robots:
-                robots = RobotFileParser(origin + "/robots.txt")
-                try:
-                    blob, _, _ = self._fetch(robots.url, scope, 512_000)
-                    robots.parse(blob.decode("utf-8", errors="replace").splitlines())
-                except HTTPError as exc:
-                    if exc.code not in {404, 410}:
-                        raise
-                    robots.parse([])
-                self.robots[origin] = robots
-            if not self.robots[origin].can_fetch(USER_AGENT, target):
-                raise ValueError("robots.txt 不允许访问该路径")
-
-        check_robots(url)
-        wait = INTERVAL_SECONDS - (time.monotonic() - self.last_request)
-        if wait > 0 and self.stop.wait(wait):
-            raise Interrupted()
-        self.check_running()
-        self.last_request = time.monotonic()
-        return core._bounded_fetch(url, scope, limit, policy="strict", public_only=True, before_redirect=check_robots)
 
 
 class GalleryLinks(core._Links):
@@ -866,6 +838,10 @@ def _rule_page(session: PublicSession, rule: dict, url: str) -> tuple[list[Item]
     if kind == "html_images" and mime in HTML_TYPES:
         links = _html(blob)
         items = _html_items(links, final, rule.get("image_select"))
+        for raw in rule.get("image_urls") or []:
+            if isinstance(raw, str) and (image := _linked_url(final, raw)):
+                items.append(Item(image))
+        items = _distinct_items(items)
         if next_url := _linked_url(final, links.next):
             next_links = [next_url]
     elif kind == "json_list" and mime in JSON_TYPES:
@@ -896,6 +872,28 @@ def _error(exc: Exception) -> str:
     return core._redact_secrets(detail or type(exc).__name__)[:1000]
 
 
+def _builtin_rule(probe: Probe, image_select: dict) -> dict:
+    hosts = sorted(_scope(probe.observed_url) | {_host(item.url) for item in probe.items})
+    return {"kind": probe.kind, "entry_url": probe.observed_url, "media_hosts": hosts,
+            "items_path": "", "image_field": "", "id_field": "", "next_path": "", "image_urls": [],
+            "image_select": image_select}
+
+
+def _replay_rule(session: PublicSession, rule: dict, expected: set[str]) -> None:
+    pending = [rule["entry_url"]]
+    visited, replay = set(), set()
+    while pending and len(visited) < 4 and not expected.issubset(replay):
+        target = pending.pop(0)
+        if target in visited:
+            continue
+        visited.add(target)
+        items, children, _ = _rule_page(session, rule, target)
+        replay.update(url_key(item.url) for item in items)
+        pending.extend(url for url in children if url not in visited)
+    if expected and not expected.issubset(replay):
+        raise ValueError("适配器回放未能重新定位入口中的图片")
+
+
 def _save_adapter(batch_id: str, source_id: str, rule: dict) -> None:
     with core.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -912,48 +910,47 @@ def _save_adapter(batch_id: str, source_id: str, rule: dict) -> None:
 def _validate_gallery(session: PublicSession, source_id: str, source: sqlite3.Row, context: dict,
                       settings: tuple[str, str, str], screened: dict) -> str | None:
     batch_id = session.batch_id
-    core._event(batch_id, source_id, "validation", "running", "检查公开入口及最多 5 张原图样本")
+    core._event(batch_id, source_id, "validation", "running", "检查公开入口并开始采集")
     probe = _probe(session, source["url"])
     matched_source_id = _register_aliases(batch_id, source_id, probe, context)
     if matched_source_id != source_id:
         core._event(batch_id, source_id, "complete", "succeeded", "已匹配来源台账中的规范入口")
         return matched_source_id
-    options = core._collector_options()
     image_select = _maybe_agent_image_select(probe.items) if probe.kind == "html_images" else core._empty_image_select()
     probe.items = _refine_items(probe.items, image_select)
-
-    def save_samples(samples):
-        with core.connect() as db:
-            db.execute("UPDATE gallery_sources SET validation_json=? WHERE source_id=?",
-                       (json.dumps(samples, ensure_ascii=False), source_id))
-
-    samples = _check_samples(session, probe, context, options, save_samples, settings, screened)
-    passing = {url_key(sample["url"]) for sample in samples if sample["status"] == "pass"}
-    if len(passing) < PASS_COUNT or len(passing) * 4 < len(samples) * 3:
-        raise ValueError(f"{len(samples)} 张样本中有 {len(passing)} 张符合学科、主题和图像要求，须至少 {PASS_COUNT} 张且通过率至少 75%")
-    core._event(batch_id, source_id, "adapter", "running", "样本验证通过，子 Agent 生成适配规则")
     session.check_running()
-    rule = _adapter(probe, samples)
-    rule["image_select"] = image_select
-    pending = [rule["entry_url"]]
-    visited, replay = set(), set()
-    while pending and len(visited) < 4 and not passing.issubset(replay):
-        target = pending.pop(0)
-        if target in visited:
-            continue
-        visited.add(target)
-        items, children, _ = _rule_page(session, rule, target)
-        replay.update(url_key(item.url) for item in items)
-        pending.extend(url for url in children if url not in visited)
-    if not passing.issubset(replay):
-        raise ValueError("适配器回放未能重新定位全部合格样本")
+    if probe.items and probe.kind == "html_images":
+        rule = _builtin_rule(probe, image_select)
+    elif probe.items:
+        observed = [{"url": item.url, "status": "pass"} for item in probe.items]
+        rule = _adapter(probe, observed)
+        rule["image_select"] = image_select
+        _replay_rule(session, rule, {url_key(item.url) for item in probe.items})
+    else:
+        blob, mime, final = session.fetch(probe.observed_url, _scope(probe.observed_url))
+        scope = _scope(final)
+        try:
+            rule = core.recover_collection(blob, mime, final, scope)
+        except ValueError as exc:
+            if "需人工或凭据接入" in str(exc):
+                raise
+            rule = None
+        if rule is None:
+            rendered = core.render_image_urls(final, scope)
+            if not rendered:
+                raise ValueError("入口页面没有可下载的 JPEG/PNG")
+            hosts = sorted(scope | {_host(item) for item in rendered})
+            rule = {"kind": "html_images", "entry_url": final, "media_hosts": [item for item in hosts if item],
+                    "items_path": "", "image_field": "", "id_field": "", "next_path": "",
+                    "image_urls": rendered, "image_select": image_select}
+        rule["image_select"] = image_select
     _save_adapter(batch_id, source_id, rule)
     return source_id
 
 
 def _store_image(batch_id: str, source: sqlite3.Row, keys: set[str], resolved: str, mime: str,
                  blob: bytes, digest: str, quality: str, note: str, version: int, recognition: dict | None,
-                 context: dict) -> None:
+                 context: dict) -> str:
     source_id = source["id"]
     keys.add(url_key(resolved))
     stored_path = None
@@ -964,13 +961,15 @@ def _store_image(batch_id: str, source: sqlite3.Row, keys: set[str], resolved: s
                 raise Interrupted()
             if any(db.execute("SELECT 1 FROM gallery_seen WHERE source_id=? AND item_key=?", (source_id, key)).fetchone() for key in keys):
                 db.executemany("INSERT OR IGNORE INTO gallery_seen VALUES(?,?)", [(source_id, key) for key in keys])
-                return
+                return "known"
             prior = db.execute("SELECT record_id FROM image_hashes WHERE sha256=?", (digest,)).fetchone()
             timestamp = core.now()
+            outcome = "known"
             if prior:
                 db.execute("""INSERT INTO image_observations(sha256,batch_id,source_id,image_url,outcome,first_record_id,created_at)
                     VALUES(?,?,?,?,'duplicate',?,?)""", (digest, batch_id, source_id, resolved, prior[0], timestamp))
                 db.execute("UPDATE batch_sources SET duplicate_count=duplicate_count+1 WHERE batch_id=? AND source_id=?", (batch_id, source_id))
+                outcome = "known"
             elif recognition:
                 record_id = uuid4().hex
                 filename = Path(urlsplit(resolved).path).name
@@ -996,7 +995,9 @@ def _store_image(batch_id: str, source: sqlite3.Row, keys: set[str], resolved: s
                 db.execute("""UPDATE batch_sources SET collected_count=collected_count+1,collected_bytes=collected_bytes+?
                     WHERE batch_id=? AND source_id=?""", (len(blob), batch_id, source_id))
                 core.log_event(db, record_id, "collected", f"图库 {source['name']}，适配器 v{version}")
+                outcome = "processed"
             db.executemany("INSERT OR IGNORE INTO gallery_seen VALUES(?,?)", [(source_id, key) for key in keys])
+            return outcome
     except Exception:
         if stored_path is not None:
             stored_path.unlink(missing_ok=True)
@@ -1029,17 +1030,21 @@ def _collect_item(session: PublicSession, source: sqlite3.Row, rule: dict, item:
     session.check_running()
     with core.connect() as db:
         duplicate = db.execute("SELECT 1 FROM image_hashes WHERE sha256=?", (digest,)).fetchone()
-    recognition = None if duplicate else screened.get(digest) or core._screen_image(blob, context, settings, stage="recognition_screen")
-    if recognition and (recognition["relevance"] != "related" or recognition["subject"] != context["subject"]):
-        outcome = recognition["relevance"] if recognition["relevance"] in {"unrelated", "uncertain"} else "unrelated"
+    try:
+        recognition = None if duplicate else screened.get(digest) or core._screen_image(blob, context, settings, stage="recognition_screen")
+    except HTTPException as exc:
+        if not core._empty_stream(exc):
+            raise
+        return "vision_empty"
+    if not duplicate and core._vision_miss(recognition, context.get("subject") or ""):
+        outcome = recognition["relevance"] if recognition and recognition["relevance"] in {"unrelated", "uncertain"} else "unrelated"
         with core.connect() as db:
             db.execute("""INSERT INTO image_observations(sha256,batch_id,source_id,image_url,outcome,created_at)
                 VALUES(?,?,?,?,?,?)""", (digest, session.batch_id, source["id"], resolved, outcome, core.now()))
         _mark_seen(source["id"], keys)
-        return "unsuitable"
-    _store_image(session.batch_id, source, keys, resolved, mime, blob, digest, quality, note,
-                 rule["version"], recognition, context)
-    return "processed"
+        return "unrelated"
+    return _store_image(session.batch_id, source, keys, resolved, mime, blob, digest, quality, note,
+                        rule["version"], recognition, context)
 
 
 def _mark_seen(source_id: str, keys: set[str]) -> None:
@@ -1069,9 +1074,11 @@ def _collect_gallery(session: PublicSession, source: sqlite3.Row, context: dict,
         db.execute("UPDATE batch_sources SET adapter_json=? WHERE batch_id=? AND source_id=?",
                    (json.dumps(rule, ensure_ascii=False), batch_id, source_id))
     core._event(batch_id, source_id, "collect", "running", f"使用已验证的适配器 v{rule['version']}")
-    downloaded = known = unsuitable = unavailable = 0
+    downloaded = known = unsuitable = unavailable = vision_empty = 0
     pages = 0
-    while pending and pages < options["max_pages"]:
+    streak = 0
+    stopped = False
+    while pending and pages < options["max_pages"] and not stopped:
         session.check_running()
         url = pending[0]
         items, children, final = _rule_page(session, rule, url)
@@ -1085,10 +1092,22 @@ def _collect_gallery(session: PublicSession, source: sqlite3.Row, context: dict,
                 known += 1
             elif outcome == "processed":
                 downloaded += 1
+                streak = 0
+            elif outcome == "unrelated":
+                unsuitable += 1
+                streak += 1
+                if streak >= core.UNRELATED_STREAK:
+                    stopped = True
+                    pending = []
+                    break
             elif outcome == "unavailable":
                 unavailable += 1
+            elif outcome == "vision_empty":
+                vision_empty += 1
             else:
                 unsuitable += 1
+        if stopped:
+            break
         session.check_running()
         visited.update((normalized_url(url, strip_tracking=False), final))
         pending = list(dict.fromkeys(link for link in [*pending[1:], *children] if link not in visited))
@@ -1103,6 +1122,14 @@ def _collect_gallery(session: PublicSession, source: sqlite3.Row, context: dict,
     with core.connect() as db:
         counts = db.execute("SELECT collected_count,duplicate_count FROM batch_sources WHERE batch_id=? AND source_id=?",
                             (batch_id, source_id)).fetchone()
+    if stopped and not (counts[0] or counts[1] or known):
+        with core.connect() as db:
+            db.execute("UPDATE gallery_sources SET cursor='' WHERE source_id=?", (source_id,))
+        raise ValueError("连续 5 张与学科主题无关，已停止")
+    if vision_empty and not stopped and not (counts[0] or counts[1] or known):
+        with core.connect() as db:
+            db.execute("UPDATE gallery_sources SET cursor='' WHERE source_id=?", (source_id,))
+        raise ValueError("视觉识别失败：模型返回的事件流没有可用内容")
     if not pending and gallery["state"] == "validated" and not (counts[0] or counts[1] or known):
         with core.connect() as db:
             db.execute("UPDATE gallery_sources SET cursor='' WHERE source_id=?", (source_id,))
@@ -1122,7 +1149,9 @@ def _collect_gallery(session: PublicSession, source: sqlite3.Row, context: dict,
     session.check_running()
     result = "partial" if pending else "succeeded"
     detail = f"新增 {counts[0]} 张，内容重复 {counts[1]} 张，下载前跳过 {known} 项，不合格 {unsuitable} 张，暂不可用 {unavailable} 张"
-    if pending:
+    if stopped:
+        detail += "，连续 5 张与学科主题无关后停止"
+    elif pending:
         detail += "，下轮从断点继续"
     when = datetime.now(timezone.utc)
     with core.connect() as db:
@@ -1140,7 +1169,8 @@ def _source_failure(batch_id: str, source_id: str, exc: Exception, validate: boo
     when = datetime.now(timezone.utc)
     with core.connect() as db:
         state = db.execute("SELECT state,adapter_version FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()
-        needs_validation = isinstance(exc, AdapterChanged) or (validate and state["state"] != "validated")
+        stored = db.execute("SELECT 1 FROM image_observations WHERE source_id=? AND outcome='collected'", (source_id,)).fetchone()
+        needs_validation = isinstance(exc, AdapterChanged) or (validate and (state["state"] != "validated" or not stored))
         pause_structure_change = isinstance(exc, AdapterChanged) and not validate
         db.execute("""UPDATE gallery_sources SET state=?,paused=CASE WHEN ? THEN 1 ELSE paused END,
             last_at=?,last_result='failed',next_at=?,detail=? WHERE source_id=?""",
@@ -1148,6 +1178,8 @@ def _source_failure(batch_id: str, source_id: str, exc: Exception, validate: boo
                     _stamp(when + WEEK) if state["state"] == "ready" and not needs_validation else "", detail, source_id))
         db.execute("UPDATE gallery_candidates SET state='failed',detail=? WHERE batch_id=? AND source_id=? AND state!='duplicate'",
                    (detail, batch_id, source_id))
+        if needs_validation and not stored:
+            db.execute("DELETE FROM gallery_seen WHERE source_id=?", (source_id,))
     core._event(batch_id, source_id, "failed", "failed", detail)
 
 
@@ -1231,6 +1263,11 @@ def _run_discovery(job: sqlite3.Row, stop: Event) -> None:
     round_number = job["search_rounds"]
     rounds_without_new = job["empty_rounds"]
     saved_page = job["search_page"]
+    if job["retry_only"]:
+        with core.connect() as db:
+            db.execute("UPDATE gallery_jobs SET retry_only=0 WHERE batch_id=?", (batch_id,))
+        core._event(batch_id, None, "retry", "succeeded", "已在本批次重试失败来源")
+        return
     while accepted < job["target_sources"] and rounds_without_new < EMPTY_ROUNDS_TO_STOP:
         _check_running(batch_id, stop)
         subject = subjects[round_number % len(subjects)]
@@ -1316,6 +1353,24 @@ def _enqueue_source(db: sqlite3.Connection, source_id: str, *, revalidate: bool,
     return batch_id
 
 
+def enqueue_ready(db: sqlite3.Connection) -> list[str]:
+    """Queue one incremental batch for every gallery that can continue and is idle."""
+    rows = db.execute("""SELECT g.source_id FROM gallery_sources g JOIN sources s ON s.id=g.source_id
+        WHERE s.deleted_at='' AND g.state IN ('ready','validated') AND g.adapter_version>0
+          AND s.access_policy!='manual' AND NOT EXISTS (
+            SELECT 1 FROM batch_sources bs WHERE bs.source_id=g.source_id AND bs.status IN ('queued','running'))
+        ORDER BY s.name,g.source_id""").fetchall()
+    return [_enqueue_source(db, row["source_id"], revalidate=False) for row in rows]
+
+
+@router.post("/sources/resume-ready", status_code=202)
+def resume_ready_sources():
+    with core.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        batch_ids = enqueue_ready(db)
+    return {"ids": batch_ids, "count": len(batch_ids)}
+
+
 class SourceRunInput(BaseModel):
     revalidate: bool = False
     discipline: str = Field(default="", max_length=100)
@@ -1345,20 +1400,43 @@ def pause_source(source_id: str, payload: PauseInput):
 
 
 def retry_batch_source(batch_id: str, source_id: str) -> dict | None:
+    """Queue one failed gallery source again inside its current batch."""
     with core.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("""SELECT bs.status,g.state,b.id FROM gallery_jobs b0 JOIN batches b ON b.id=b0.batch_id
+        row = db.execute("""SELECT bs.status,g.state,g.adapter_version,g.cursor,j.kind,j.state AS job_state,j.retry_only
+            FROM gallery_jobs j JOIN batches b ON b.id=j.batch_id
             JOIN batch_sources bs ON bs.batch_id=b.id JOIN gallery_sources g ON g.source_id=bs.source_id
             WHERE b.id=? AND bs.source_id=?""", (batch_id, source_id)).fetchone()
         if not row:
             return None
         if row["status"] != "failed":
             raise HTTPException(409, "只有失败的来源任务可以重试")
-        revalidate = row["state"] not in {"validated", "ready"}
-        if revalidate:
-            _require_validation_models()
-        new_id = _enqueue_source(db, source_id, revalidate=revalidate)
-    return {"ok": True, "status": "queued", "id": new_id}
+        if row["job_state"] == "running":
+            raise HTTPException(409, "该批次正在采集，请等这一轮结束后再重试该来源")
+        if db.execute("SELECT 1 FROM batch_vision_jobs WHERE batch_id=? AND status='running'", (batch_id,)).fetchone():
+            raise HTTPException(409, "请等待批次 AI 补跑结束后再重试来源")
+        if db.execute("""SELECT 1 FROM batch_sources WHERE source_id=? AND batch_id!=? AND status IN ('queued','running')""",
+                      (source_id, batch_id)).fetchone():
+            raise HTTPException(409, "该图库已有采集任务")
+        collecting = bool(row["adapter_version"]) and (
+            _resumable_cursor(row["cursor"]) or row["state"] in {"ready", "validated"})
+        if row["state"] == "failed":
+            if collecting:
+                db.execute("UPDATE gallery_sources SET state='ready',detail='' WHERE source_id=?", (source_id,))
+            else:
+                db.execute("UPDATE gallery_sources SET state='testing',detail='',validation_json='[]' WHERE source_id=?", (source_id,))
+                if row["kind"] == "discovery":
+                    _require_validation_models()
+        db.execute("""UPDATE gallery_candidates SET state=?,detail=''
+            WHERE batch_id=? AND source_id=? AND state!='duplicate'""",
+                   ("collecting" if collecting else "testing", batch_id, source_id))
+        db.execute("""UPDATE batch_sources SET status='queued',stage='queued',error='',progress=0,attempts=attempts+1,updated_at=?
+            WHERE batch_id=? AND source_id=?""", (core.now(), batch_id, source_id))
+        retry_only = 1 if row["kind"] == "discovery" and not (row["job_state"] == "queued" and not row["retry_only"]) else row["retry_only"]
+        db.execute("UPDATE gallery_jobs SET state='queued',retry_only=? WHERE batch_id=?", (retry_only, batch_id))
+        db.execute("UPDATE batches SET status='queued' WHERE id=?", (batch_id,))
+    core._event(batch_id, source_id, "retry", "queued", "在本批次重新排队")
+    return {"ok": True, "status": "queued"}
 
 
 def _cancel_source(batch_id: str, source_id: str) -> None:
@@ -1440,7 +1518,7 @@ def resume_cancelled_batch(db: sqlite3.Connection, batch_id: str, *, retry_faile
             db.execute("UPDATE gallery_sources SET state=?,detail='' WHERE source_id=?",
                        ("ready" if collecting else "testing", job["source_id"]))
     if job and job["state"] == "cancelled":
-        db.execute("UPDATE gallery_jobs SET state='queued' WHERE batch_id=?", (batch_id,))
+        db.execute("UPDATE gallery_jobs SET state='queued',retry_only=0 WHERE batch_id=?", (batch_id,))
     if retry_failed:
         _requeue_failed_sources(db, batch_id)
     db.execute("UPDATE batches SET status='queued' WHERE id=?", (batch_id,))

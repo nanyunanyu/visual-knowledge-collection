@@ -114,12 +114,12 @@ def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, 
     assert result["status"] == "completed", result
     assert [c["state"] for c in result["discovery"]["candidates"]] == ["succeeded", "duplicate", "succeeded"]
     assert [task["collected_count"] for task in result["sources"]] == [3, 0, 3]
-    assert len(adapter_calls) == 2 and len(annotation_calls) == 6
-    assert requests.count("https://gallery.example/assets/1.png") == 2
+    assert len(adapter_calls) == 0 and len(annotation_calls) == 6
+    assert requests.count("https://gallery.example/assets/1.png") == 1
     first = result["discovery"]["candidates"][0]["source_id"]
     sources = {source["id"]: source for source in client.get("/api/sources").json()["items"]}
     assert sources[first]["gallery"]["license_url"] == LICENSE
-    assert len(sources[first]["gallery"]["validation"]) == 3
+    assert sources[first]["gallery"]["state"] == "ready"
     with backend.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM provenance WHERE verified=0").fetchone()[0] == 6
 
@@ -154,8 +154,10 @@ def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, 
 def test_rediscovery_retries_failed_first_collection_using_registered_source(gallery, monkeypatch, use_new_alias):
     add_page, requests, _, adapter_calls, _, _ = gallery
     add_page(COLLECTION, [1, 2])
+    monkeypatch.setattr(backend, "_vision_call", lambda *args, **kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
     first_batch = _start_discovery(monkeypatch, [COLLECTION])
     assert discovery.work_once(Event())
+    monkeypatch.setattr(backend, "_vision_call", lambda *args, **kwargs: VISION_RELATED)
     first = _detail(first_batch)
     source_id = first["sources"][0]["source_id"]
     assert first["discovery"]["candidates"][0]["state"] == "failed"
@@ -180,7 +182,7 @@ def test_rediscovery_retries_failed_first_collection_using_registered_source(gal
     assert candidate["source_id"] == source_id and candidate["state"] == "succeeded"
     assert "补做首采" in candidate["detail"]
     assert COLLECTION not in prompts[0]["exclude"]
-    assert len(adapter_calls) == 1
+    assert len(adapter_calls) == 0
     with backend.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM gallery_sources WHERE state!='alias'").fetchone()[0] == 1
         assert [tuple(row) for row in db.execute("SELECT source_id,COUNT(*) FROM provenance GROUP BY source_id")] == [(source_id, 3)]
@@ -217,7 +219,7 @@ def test_rediscovery_continues_empty_first_scan_from_saved_page(gallery, monkeyp
     result = _detail(next_batch)
     assert result["discovery"]["accepted_sources"] == 1
     assert [(task["source_id"], task["collected_count"]) for task in result["sources"]] == [(source_id, 2)]
-    assert len(adapter_calls) == 2
+    assert len(adapter_calls) == 0
     assert next_page in requests and COLLECTION not in requests
 
 
@@ -249,11 +251,11 @@ def test_incomplete_registered_source_respects_automation_controls(gallery, monk
 @pytest.mark.parametrize("mode", ["resolution", "damaged", "unrelated"])
 def test_bad_samples_never_publish_adapter(gallery, monkeypatch, mode):
     add_page, _, _, adapter_calls, _, images = gallery
-    add_page(COLLECTION, [1, 2, 3])
+    add_page(COLLECTION, [1, 2, 3, 4, 5] if mode == "unrelated" else [1, 2, 3])
     if mode == "resolution":
         _collector_config(resolution_mode="1080p")
     elif mode == "damaged":
-        images[2] = b"damaged"
+        images[1] = images[2] = images[3] = b"damaged"
     else:
         monkeypatch.setattr(backend, "_vision_call", lambda *args, **kwargs: {"relevance": "unrelated", "subject": "", "reason": "无学科内容"})
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
@@ -261,8 +263,11 @@ def test_bad_samples_never_publish_adapter(gallery, monkeypatch, mode):
     assert _detail(batch_id)["status"] == "completed_with_errors"
     assert not adapter_calls
     with backend.connect() as db:
-        assert db.execute("SELECT state FROM gallery_sources").fetchone()[0] == "failed"
+        state, detail = db.execute("SELECT state,detail FROM gallery_sources").fetchone()
+        assert state == "failed"
         assert not db.execute("SELECT 1 FROM records").fetchone()
+    if mode == "unrelated":
+        assert "连续 5 张" in detail
 
 
 def test_weekly_uses_checkpoints_and_resumes_after_restart(gallery, monkeypatch):
@@ -338,12 +343,12 @@ def test_cross_entry_redirects_merge_to_one_canonical_source(gallery, monkeypatc
     assert [candidate["state"] for candidate in result["discovery"]["candidates"]] == ["succeeded", "duplicate"]
     assert len(result["sources"]) == 2
     assert result["sources"][1]["status"] == "succeeded"
-    assert len(adapter_calls) == 1
+    assert len(adapter_calls) == 0
     with backend.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM gallery_adapters").fetchone()[0] == 1
 
 
-def test_public_fetch_is_fail_closed_for_scope_dns_and_robots(gallery, monkeypatch):
+def test_public_fetch_ignores_robots_and_stays_fail_closed_for_scope(gallery, monkeypatch):
     add_page, requests, _, _, _, _ = gallery
     add_page(COLLECTION, [1, 2, 3])
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
@@ -357,15 +362,64 @@ def test_public_fetch_is_fail_closed_for_scope_dns_and_robots(gallery, monkeypat
         return b"User-agent: *\nDisallow: /private/", "text/plain", url
 
     monkeypatch.setattr(backend, "_bounded_fetch", disallow)
-    with pytest.raises(ValueError, match="robots.txt 不允许"):
-        session.fetch("https://gallery.example/private/photo.png", {"gallery.example"})
-    assert requests == ["https://gallery.example/robots.txt"]
+    blob, mime, final = session.fetch("https://gallery.example/private/photo.png", {"gallery.example"})
+    assert requests == ["https://gallery.example/private/photo.png"]
+    assert b"Disallow" in blob and final.endswith("/private/photo.png") and mime == "text/plain"
 
     monkeypatch.setattr(backend.socket, "getaddrinfo", lambda *args, **kwargs: [
         (0, 0, 0, "", ("1.1.1.1", 443)), (0, 0, 0, "", ("127.0.0.1", 443)),
+        (0, 0, 0, "", ("2001::1", 443)),
     ])
-    with pytest.raises(ValueError, match="非公网"):
-        backend._safe_public_host("https://gallery.example/photo.png", {"gallery.example"}, public_only=True)
+    host, addresses = backend._source_destination("https://gallery.example/photo.png", {"gallery.example"}, public_only=True)
+    assert host == "gallery.example" and addresses == ("1.1.1.1",)
+
+
+def test_failed_source_retries_inside_the_same_batch(gallery, monkeypatch):
+    add_page, _, _, _, _, _ = gallery
+    add_page(COLLECTION, [1, 2, 3, 4, 5])
+    monkeypatch.setattr(backend, "_vision_call", lambda *_args, **_kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    source_id = _detail(batch_id)["sources"][0]["source_id"]
+    monkeypatch.setattr(backend, "_vision_call", lambda *_args, **_kwargs: VISION_RELATED)
+
+    def refuse_search(*_args, **_kwargs):
+        raise AssertionError("重试不应重新搜索")
+
+    monkeypatch.setattr(backend, "_provider_request", refuse_search)
+    response = client.post(f"/api/batches/{batch_id}/sources/{source_id}/retry")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "status": "queued"}
+    with backend.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
+        job = db.execute("SELECT retry_only,state FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()
+        assert (job["retry_only"], job["state"]) == (1, "queued")
+    assert discovery.work_once(Event())
+    task = _detail(batch_id)["sources"][0]
+    assert task["status"] == "succeeded", task
+    assert task["collected_count"] == 5
+    with backend.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
+        assert db.execute("SELECT retry_only FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()[0] == 0
+
+
+def test_rendered_urls_are_collected_when_static_html_has_no_image(gallery, monkeypatch):
+    _add_page, _requests, _annotations, adapter_calls, pages, images = gallery
+    url = "https://gallery.example/scripted"
+    pages[url] = (b"<html><div id='app'></div></html>", "text/html", url)
+    images[9] = _png_bytes()
+    def recover(*_args, **_kwargs):
+        raise ValueError("入口页面没有可下载的 JPEG/PNG")
+
+    monkeypatch.setattr(backend, "recover_collection", recover)
+    monkeypatch.setattr(backend, "render_image_urls", lambda entry, hosts: ["https://gallery.example/assets/9.png"])
+    batch_id = _start_discovery(monkeypatch, [url])
+    assert discovery.work_once(Event())
+    result = _detail(batch_id)
+    assert result["status"] == "completed", result
+    assert result["sources"][0]["status"] == "succeeded", result["sources"][0]
+    assert result["sources"][0]["collected_count"] == 1
+    assert adapter_calls == []
 
 
 def test_tracking_cleanup_preserves_semantic_query_order():
@@ -474,7 +528,7 @@ def test_restart_recovers_claimed_candidate_without_searching_again(gallery, mon
     backend.init_db()
     monkeypatch.setattr(discovery, "search", lambda _: pytest.fail("已保存的搜索页可达到目标，无需重新搜索"))
     assert discovery.work_once(Event())
-    assert len(adapter_calls) == 2
+    assert len(adapter_calls) == 0
     detail = _detail(batch_id)
     assert detail["status"] == "completed" and detail["discovery"]["accepted_sources"] == 2
     assert detail["discovery"]["search_rounds"] == 1
@@ -502,9 +556,9 @@ def test_collection_and_incremental_skip_unrelated_images_before_writing_records
     source_id = detail["sources"][0]["source_id"]
     assert detail["sources"][0]["collected_count"] == 4 and len(annotation_calls) == 4
     assert all(context["topic"] == "坐标系" for context, _ in cases)
-    assert len([1 for _, stage in cases if stage == "recognition_sample"]) == 3
-    assert len([1 for _, stage in cases if stage == "recognition_screen"]) == 2
-    assert len(adapter_calls) == 1
+    assert len([1 for _, stage in cases if stage == "recognition_sample"]) == 0
+    assert len([1 for _, stage in cases if stage == "recognition_screen"]) == 5
+    assert len(adapter_calls) == 0
 
     add_page(next_page, [4, 5, 6, 7])
     run = client.post(f"/api/sources/{source_id}/run", json={}).json()["id"]

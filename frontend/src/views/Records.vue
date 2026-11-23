@@ -9,7 +9,7 @@ const route = useRoute();
 const data = ref<{items: Data[]; total: number; vision_eligible: number}>({ items: [], total: 0, vision_eligible: 0 });
 const loading = ref(false), q = ref(""), status = ref(""), visionFilter = ref(""), page = ref(1), pageSize = 50;
 const table = ref<TableInstance>(), selected = ref<Data[]>([]), submitting = ref(false);
-const job = ref<ReviewVisionJob | null>(null), jobError = ref("");
+const job = ref<ReviewVisionJob | null>(null), jobError = ref(""), stopping = ref(false);
 const jobRunning = computed(() => job.value?.status === "running");
 let listRequest = 0, jobRequest = 0, timer: number | undefined;
 const detailOpen = ref(false), saving = ref(false), generating = ref(false), record = ref<Data | null>(null);
@@ -73,6 +73,15 @@ async function submitVision(all: boolean) {
   } catch (e) { ElMessage.error((e as Error).message); }
   finally { void refreshJob(); submitting.value = false; }
 }
+async function stopVision() {
+  if (!jobRunning.value || stopping.value) return;
+  stopping.value = true;
+  try {
+    await api("/records/vision/job/cancel", { method: "POST" });
+    ElMessage.success("已停止识别，正在处理的这一张会完成");
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { stopping.value = false; void refreshJob(); }
+}
 function open(row: Data) { record.value = { ...row }; suggestion.value = null; for (const key of Object.keys(form) as (keyof typeof form)[]) form[key] = row[key] || ""; for (const key of Object.keys(license) as (keyof typeof license)[]) (license as any)[key] = row[key] ?? (key === "usage_scope" ? "internal_research" : ["license_verified", "quality_override_confirmed"].includes(key) ? false : ""); detailOpen.value = true; }
 async function saveText() { if (!record.value) return; saving.value = true; try { await api(`/records/${encodeURIComponent(record.value.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) }); ElMessage.success("标注已保存"); await load(); } catch (e) { ElMessage.error((e as Error).message); } finally { saving.value = false; } }
 async function review(next: "approved" | "rejected" | "pending") { if (!record.value) return; saving.value = true; try { await api(`/records/${encodeURIComponent(record.value.id)}/review`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...license, status: next }) }); ElMessage.success(next === "approved" ? "记录已通过审核" : next === "rejected" ? "记录已拒绝" : "记录已退回待复核"); await load(); } catch (e) { ElMessage.error((e as Error).message); } finally { saving.value = false; } }
@@ -131,7 +140,8 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
     </div>
     <el-alert v-if="!qualityOnly && jobError" title="暂时无法获取 AI 批量任务状态" type="warning" :closable="false" />
     <section v-if="!qualityOnly && job" class="records-job" aria-label="批量 AI 进度" aria-live="polite">
-      <div class="records-job-summary"><b>{{ jobRunning ? '批量 AI 处理中' : job.status === 'failed' ? '批量 AI 已中断' : '批量 AI 已结束' }}</b><span>{{ job.processed }} / {{ job.total }}</span>
+      <div class="records-job-summary"><b>{{ jobRunning ? '批量 AI 处理中' : job.status === 'failed' ? '批量 AI 已中断' : job.status === 'cancelled' ? '识别已停止' : '批量 AI 已结束' }}</b><span>{{ job.processed }} / {{ job.total }}</span>
+        <el-button v-if="jobRunning" type="danger" plain :loading="stopping" @click="stopVision">停止识别</el-button>
         <span class="muted">已生成 {{ job.generated }} · 不相关 {{ job.unrelated }} · 不确定 {{ job.uncertain }} · 失败 {{ job.failed }} · 跳过 {{ job.skipped }}</span>
         <el-button v-if="job.failed" link type="primary" @click="visionFilter = 'failed'">查看失败</el-button>
       </div>
@@ -159,7 +169,7 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
   </section>
   <el-dialog v-model="detailOpen" :title="record ? `${record.id} · ${record.file}` : '记录详情'" width="min(980px, calc(100vw - 32px))" align-center class="workspace-dialog">
     <template v-if="record"><div class="review-layout"><div class="review-image-wrap"><img class="review-image" :src="`/api/images/${encodeURIComponent(record.id)}`" :alt="record.file"/><div class="quality-card"><b>图片质量检查</b><el-tag :type="statusType[record.quality]">{{ statusText[record.quality] || record.quality }}</el-tag><p>{{ record.quality_note || "—" }}</p></div><div class="quality-card"><b>导出许可门槛</b><el-tag :type="record.license_verified && record.license ? 'success' : 'warning'">{{ record.license_verified && record.license ? "许可已核验" : "待补全许可" }}</el-tag><p>只有审核通过且许可已核验的记录才能导出。</p></div></div>
-      <div class="review-form"><div class="section-heading"><div><h2>图文标注</h2><p>固定 7 列导出格式；文本用中文。</p></div><el-button :icon="MagicStick" :loading="generating" :disabled="record.quality === 'reject' || ['unrelated','uncertain'].includes(record.vision_state)" @click="generate">AI 生成建议</el-button></div>
+      <div class="review-form"><div class="section-heading"><div><h2>图文标注</h2><p>固定 7 列导出格式；文本用中文。</p></div><div class="review-heading-actions"><el-button v-if="jobRunning" type="danger" plain :loading="stopping" @click="stopVision">停止识别</el-button><el-button :icon="MagicStick" :loading="generating" :disabled="record.quality === 'reject' || ['unrelated','uncertain'].includes(record.vision_state)" @click="generate">AI 生成建议</el-button></div></div>
         <div v-if="record.vision_state && record.vision_state !== 'not_applicable'" class="vision-status" aria-live="polite">
           <b>AI 处理：{{ visionLabels[record.vision_state as VisionState] }}</b><p v-if="record.vision_note">{{ record.vision_note }}</p>
           <el-alert v-if="record.vision_error" :title="record.vision_error" type="error" :closable="false" />
@@ -190,6 +200,7 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
 .vision-error-text { color: var(--el-color-danger); }
 .records-pagination { justify-content: flex-end; padding-top: 10px; }
 .records-table-wrap { flex: 1; min-height: 0; width: 100%; }
+.review-heading-actions { display: flex; gap: 8px; }
 .vision-status, .vision-preview { border-top: 1px solid var(--el-border-color-light); padding: 12px 0; overflow-wrap: anywhere; }
 .vision-status p, .vision-preview p { margin: 6px 0; }
 </style>

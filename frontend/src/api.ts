@@ -17,14 +17,14 @@ export type VisionState = keyof typeof visionLabels;
 export type VisionSummary = {
   counts: Partial<Record<VisionState, number>>;
   failures: { id: string; file: string; state: VisionState; error: string }[];
-  job: { status: "running" | "completed" | "failed"; kind: "retry" | "recheck"; total: number; processed: number; error: string } | null;
+  job: { status: "running" | "completed" | "failed" | "cancelled"; kind: "retry" | "recheck"; total: number; processed: number; error: string } | null;
   can_retry: boolean;
   can_recheck: boolean;
   legacy_recheck_count: number;
   review_running: boolean;
 };
 export type ReviewVisionJob = {
-  id: string; status: "running" | "completed" | "failed"; total: number; processed: number;
+  id: string; status: "running" | "completed" | "failed" | "cancelled"; total: number; processed: number;
   generated: number; unrelated: number; uncertain: number; failed: number; skipped: number; error: string;
 };
 export type Annotation = Record<"discipline" | "subfield" | "image_type" | "knowledge_point" | "description", string>;

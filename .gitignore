@@ -6,6 +6,7 @@ backend/.env
 data/app.db
 data/app.db.*
 data/backups/
+data/bioart/
 data/images/*
 !data/images/demo-*.png
 data/.secrets/
