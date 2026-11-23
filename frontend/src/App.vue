@@ -13,7 +13,7 @@ const nav = [
   { path: "/records", label: "图文审核", icon: Picture },
   { path: "/quality", label: "质量门禁", icon: CircleCheck },
   { path: "/batches", label: "批次管理", icon: Files },
-  { path: "/sources", label: "来源目录", icon: Link },
+  { path: "/sources", label: "来源台账", icon: Link },
 ];
 </script>
 <template>

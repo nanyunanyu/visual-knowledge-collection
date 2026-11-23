@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
-import { api, type Data } from "../api";
+import { api, type CollectorConfig, type Data } from "../api";
 type Kind = "agent" | "vision";
 type Model = { id: string };
 type Action = "models" | "test" | "save";
@@ -13,7 +13,40 @@ const connectionErrors = ref<Record<Kind, string>>({agent: "", vision: ""});
 const fetched = ref<Record<Kind, boolean>>({agent: false, vision: false});
 const pending = ref<Record<Kind, Action | null>>({agent: null, vision: null});
 const busy = computed(() => !!(pending.value.agent || pending.value.vision));
-const collector=ref({policy:"open",allow_private_hosts:false,max_pages:3}),collectorSaving=ref(false);
+const collector = ref<CollectorConfig>({
+  policy: "open", allow_private_hosts: false, max_pages: 3,
+  max_image_mib: 20, resolution_mode: "any",
+  custom_long_edge: 1280, custom_short_edge: 720,
+});
+const collectorSaving = ref(false);
+const discovery = ref<Data | null>(null);
+const checkingSearch = ref(false);
+const savingSchedule = ref(false);
+const searchError = ref("");
+async function checkSearch() {
+  checkingSearch.value = true;
+  searchError.value = "";
+  try {
+    const result = await api<{ sources: number }>("/config/discovery/search-check", { method: "POST" });
+    if (discovery.value) discovery.value.search_verified = true;
+    ElMessage.success(`网页搜索检查通过，返回 ${result.sources} 个出处`);
+  } catch (e) {
+    searchError.value = (e as Error).message;
+    discovery.value = await api("/config/discovery").catch(() => discovery.value);
+  } finally { checkingSearch.value = false; }
+}
+async function saveSchedule() {
+  if (!discovery.value) return;
+  savingSchedule.value = true;
+  try {
+    discovery.value = await api("/config/discovery", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ weekly_enabled: discovery.value.weekly_enabled }),
+    });
+    ElMessage.success("续采设置已保存");
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { savingSchedule.value = false; }
+}
 const forms = { agent, vision };
 function applyProfile(kind: Kind, profile: Data) {
   if (state.value) state.value[kind] = profile;
@@ -24,6 +57,7 @@ async function load() {
   try {
     const loaded = await api<Data>("/config");
     state.value = loaded;
+    discovery.value = loaded.discovery;
     applyProfile("agent", loaded.agent);
     applyProfile("vision", loaded.vision);
     Object.assign(collector.value, loaded.collector || {});
@@ -84,6 +118,7 @@ async function configure(kind: Kind, action: Action) {
       ElMessage.success(result.message);
     } else {
       applyProfile(kind, result);
+      if (kind === "agent") discovery.value = await api("/config/discovery");
       ElMessage.success("配置已保存，密钥不会回显");
     }
   } catch (e) {
@@ -92,7 +127,32 @@ async function configure(kind: Kind, action: Action) {
     pending.value[kind] = null;
   }
 }
-async function saveCollector(){collectorSaving.value=true;try{const saved=await api<Data>("/config/collector",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(collector.value)});Object.assign(collector.value,saved);ElMessage.success("采集策略已保存");}catch(e){ElMessage.error((e as Error).message);}finally{collectorSaving.value=false;}}
+async function saveCollector() {
+  const fields = collector.value;
+  const validEdges = Number.isInteger(fields.custom_long_edge) && Number.isInteger(fields.custom_short_edge)
+    && fields.custom_long_edge >= fields.custom_short_edge;
+  const payload = fields.resolution_mode === "custom" || validEdges
+    ? fields : {...fields, custom_long_edge: 1280, custom_short_edge: 720};
+  if (![payload.max_pages, payload.max_image_mib, payload.custom_long_edge, payload.custom_short_edge].every(Number.isInteger)) {
+    ElMessage.error("请填写采集策略中的数值项");
+    return;
+  }
+  if (payload.custom_short_edge > payload.custom_long_edge) {
+    ElMessage.error("自定义分辨率的短边不能大于长边");
+    return;
+  }
+  collectorSaving.value = true;
+  try {
+    collector.value = await api<CollectorConfig>("/config/collector", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
+    });
+    ElMessage.success("采集策略已保存");
+  } catch (e) {
+    ElMessage.error((e as Error).message);
+  } finally {
+    collectorSaving.value = false;
+  }
+}
 onMounted(load);
 </script>
 <template>
@@ -122,9 +182,42 @@ onMounted(load);
       <div class="toolbar"><el-button :loading="pending.vision==='test'" :disabled="vision.clear_api_key" @click="configure('vision', 'test')">检查连接</el-button><el-button type="primary" :loading="pending.vision==='save'" @click="configure('vision', 'save')">保存视觉配置</el-button></div>
     </el-form>
   </section>
+  <section v-if="discovery" class="panel provider-form">
+    <div class="section-heading"><h2>自主探索与续采</h2></div>
+    <el-form label-position="top">
+      <el-form-item label="主 Agent 网页搜索">
+        <div class="discovery-actions">
+          <el-tag :type="discovery.search_verified ? 'success' : 'info'">{{ discovery.search_verified ? '检查通过' : '待检查' }}</el-tag>
+          <el-button :loading="checkingSearch" :disabled="busy || loading" @click="checkSearch">检查网页搜索</el-button>
+        </div>
+        <div class="field-help">使用已保存的主 Agent 配置实际搜索一次，可能计费。</div>
+      </el-form-item>
+      <el-alert v-if="searchError" :title="searchError" type="error" :closable="false" />
+      <el-form-item label="每周增量采集">
+        <el-switch v-model="discovery.weekly_enabled" :disabled="savingSchedule" />
+        <div class="field-help">后端运行时每 7 天更新已验证图库。重启后补跑到期任务，可从来源台账单独暂停。</div>
+      </el-form-item>
+      <el-button type="primary" :loading="savingSchedule" @click="saveSchedule">保存续采设置</el-button>
+    </el-form>
+  </section>
   <section class="panel provider-form"><div class="section-heading"><div><h2>采集策略</h2><p>决定采集入口是否按许可/授权状态拦截；默认放开，许可核验在复核与导出阶段把关。</p></div><el-tag :type="collector.policy==='open'?'success':'warning'">{{collector.policy==='open'?'开放尝试':'严格拦截'}}</el-tag></div>
-    <el-form label-position="top"><el-form-item label="授权判断模式"><el-select v-model="collector.policy" style="width:100%"><el-option label="开放尝试：任意来源都进入采集，失败只记真实硬原因" value="open"/><el-option label="严格拦截：保留旧的申请/采购/授权关键词拦截" value="strict"/></el-select><div class="field-help">导出闸门不受此开关影响：未核验许可的记录始终不能进入正式 CSV。</div></el-form-item>
-    <el-form-item label="JSON 列表适配最多翻页数"><el-input-number v-model="collector.max_pages" :min="1" :max="10"/><div class="field-help">仅用于 json_list 适配器的分页上限，控制单来源请求量。</div></el-form-item>
+    <el-form label-position="top" :disabled="loading || collectorSaving" @submit.prevent><el-form-item label="授权判断模式"><el-select v-model="collector.policy" style="width:100%"><el-option label="开放尝试：任意来源都进入采集，失败只记真实硬原因" value="open"/><el-option label="严格拦截：保留旧的申请/采购/授权关键词拦截" value="strict"/></el-select><div class="field-help">导出闸门不受此开关影响：未核验许可的记录始终不能进入正式 CSV。</div></el-form-item>
+    <div class="collector-grid">
+      <el-form-item label="单张图片下载上限 (MiB)"><el-input-number v-model="collector.max_image_mib" :min="1" :max="100" :precision="0" controls-position="right" /></el-form-item>
+      <el-form-item label="JSON 列表适配最多翻页数"><el-input-number v-model="collector.max_pages" :min="1" :max="10" :precision="0" controls-position="right" /></el-form-item>
+    </div>
+    <el-form-item label="原图最低分辨率">
+      <el-select v-model="collector.resolution_mode" class="resolution-select">
+        <el-option label="不限分辨率" value="any" />
+        <el-option label="720p · 1280 × 720" value="720p" />
+        <el-option label="1080p · 1920 × 1080" value="1080p" />
+        <el-option label="自定义" value="custom" />
+      </el-select>
+    </el-form-item>
+    <div v-if="collector.resolution_mode === 'custom'" class="collector-grid">
+      <el-form-item label="最小长边 (像素)"><el-input-number v-model="collector.custom_long_edge" :min="1" :max="16384" :precision="0" controls-position="right" /></el-form-item>
+      <el-form-item label="最小短边 (像素)"><el-input-number v-model="collector.custom_short_edge" :min="1" :max="16384" :precision="0" controls-position="right" /></el-form-item>
+    </div>
     <el-form-item label="允许私网 / 本地镜像地址"><el-switch v-model="collector.allow_private_hosts"/><div class="field-help">默认关闭。仅在内网镜像或本地试点需要时开启。</div></el-form-item>
     <div class="toolbar"><el-button type="primary" :loading="collectorSaving" @click="saveCollector">保存采集策略</el-button></div></el-form>
   </section>
@@ -132,8 +225,12 @@ onMounted(load);
 </template>
 
 <style scoped>
+.discovery-actions { display: flex; gap: 12px; align-items: center; }
 .model-picker { display: flex; gap: 8px; width: 100%; }
 .model-picker .el-autocomplete { flex: 1; min-width: 0; }
 .model-input { width: 100%; }
 .connection-error { margin-bottom: 16px; }
+.collector-grid { display: flex; flex-wrap: wrap; column-gap: 24px; }
+.collector-grid .el-input-number { width: 144px; max-width: 100%; }
+.resolution-select { width: min(100%, 300px); }
 </style>

@@ -12,7 +12,7 @@ export const router = createRouter({
     { path: "/records", component: Records, meta: { title: "图文审核" } },
     { path: "/quality", component: Records, props: { qualityOnly: true }, meta: { title: "质量门禁" } },
     { path: "/batches", component: Batches, meta: { title: "批次管理" } },
-    { path: "/sources", component: Sources, meta: { title: "来源目录" } },
+    { path: "/sources", component: Sources, meta: { title: "来源台账" } },
     { path: "/settings", component: Settings, meta: { title: "设置" } },
   ],
 });
