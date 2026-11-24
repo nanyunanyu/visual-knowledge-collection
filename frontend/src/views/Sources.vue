@@ -142,7 +142,7 @@ onBeforeUnmount(() => { ++loadRequest; });
 <SourceImports ref="imports" :visible="tab === 'imports'" @uploaded="tab = 'imports'" @changed="load" @active="activeImports = $event" />
 <section v-show="tab === 'catalog'" class="panel catalog-panel" aria-label="来源列表">
   <div class="toolbar catalog-toolbar">
-    <el-input v-model="q" :prefix-icon="Search" clearable maxlength="500" placeholder="搜索来源、学科、类型或许可" aria-label="搜索来源" class="catalog-search" />
+    <el-input v-model="q" :prefix-icon="Search" clearable maxlength="500" placeholder="搜索来源、学科、类型、许可或入口链接" aria-label="搜索来源" class="catalog-search" />
     <el-select v-model="category" clearable placeholder="全部类别" aria-label="来源类别" class="catalog-filter"><el-option v-for="item in data.categories" :key="item" :label="item" :value="item"/></el-select>
     <el-select v-model="gallery" clearable placeholder="图库状态" aria-label="图库状态" class="catalog-filter"><el-option v-for="(label, state) in galleryLabels" :key="state" :label="label" :value="state"/><el-option label="目录候选" value="none"/></el-select>
     <el-select v-model="collected" clearable placeholder="采集情况" aria-label="采集情况" class="catalog-filter"><el-option label="已采集" value="yes"/><el-option label="未采集" value="no"/></el-select>

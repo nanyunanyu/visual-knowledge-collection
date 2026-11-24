@@ -210,6 +210,23 @@ def test_bulk_filter_snapshot_exclusions_state_changes_and_replay():
         assert {row[0] for row in connection.execute("SELECT source_id FROM batch_sources")} == {"changed", "selected"}
 
 
+def test_catalog_search_matches_entry_links():
+    source("plants", name="植物图库", url="详见 https://Gallery.example.org/plants 备用说明")
+    source("renamed", name="迁址图库", url="https://old.example.org/start")
+    source("other", name="其他图库", url="https://other.example.org/plants")
+    with db.connect() as connection:
+        connection.execute("""INSERT INTO gallery_sources(source_id,canonical_url,state)
+            VALUES('renamed','https://canon.example.org/entry','ready')""")
+        connection.execute("INSERT INTO gallery_aliases VALUES('https://canon.example.org/entry','renamed')")
+
+    pasted = client.get("/api/v1/sources", params={"q": "https://gallery.example.org/plants/?utm_source=newsletter"}).json()
+    assert [item["id"] for item in pasted["items"]] == ["plants"]
+    bare = client.get("/api/v1/sources", params={"q": "gallery.example.org/plants"}).json()
+    assert [item["id"] for item in bare["items"]] == ["plants"]
+    canonical = client.get("/api/v1/sources", params={"q": "https://canon.example.org/entry/"}).json()
+    assert [item["id"] for item in canonical["items"]] == ["renamed"]
+
+
 def test_bulk_pause_resume_policy_and_manual_batch(monkeypatch):
     monkeypatch.setenv("AGENT_API_KEY", "unused")
     monkeypatch.setenv("AGENT_MAIN_MODEL", "planner")

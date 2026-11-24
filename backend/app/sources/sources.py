@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 from openpyxl import load_workbook
 from ..errors import BusinessError
 from pydantic import BaseModel, Field
@@ -23,6 +24,32 @@ _COLLECTED_SOURCE = """EXISTS (SELECT 1 FROM records r JOIN provenance p ON p.re
     WHERE p.source_id=s.id OR (p.source_id='' AND p.source_name=s.name))"""
 
 _GALLERY_FILTERS = {"ready", "validated", "testing", "failed", "legacy", "alias", "none"}
+_URL = re.compile(r"https?://[^\s<>\[\]，、；。]+", re.I)
+_DOMAIN = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>]*)?", re.I)
+
+def _entry_keys(q: str) -> list[str]:
+    from ..collection.search import normalized_url
+
+    probes = [match.group(0).rstrip(".,;。；，、）】") for match in _URL.finditer(q)]
+    bare = q.strip()
+    if _DOMAIN.fullmatch(bare):
+        probes.append("https://" + bare)
+    keys = []
+    for probe in probes:
+        try:
+            key = normalized_url(probe)
+        except (ValueError, UnicodeError):
+            continue
+        keys.append(key)
+        if key.endswith("/") and key.count("/") > 2:
+            keys.append(key.rstrip("/"))
+        elif not key.endswith("/"):
+            keys.append(key + "/")
+    return list(dict.fromkeys(keys))
+
+def _contains(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 def source_filters(q="", category="", gallery="", collected="", manual_available=False):
     if gallery and gallery not in _GALLERY_FILTERS:
@@ -31,8 +58,18 @@ def source_filters(q="", category="", gallery="", collected="", manual_available
         raise BusinessError(422, "未知的采集状态")
     clauses, args = ["s.deleted_at=''"], []
     if q:
-        clauses.append("(s.name LIKE ? OR s.disciplines LIKE ? OR s.image_types LIKE ? OR s.license LIKE ?)")
+        parts = ["s.name LIKE ?", "s.disciplines LIKE ?", "s.image_types LIKE ?", "s.license LIKE ?", "s.url ILIKE ?"]
         args.extend([f"%{q}%"] * 4)
+        args.append(_contains(q))
+        keys = _entry_keys(q)
+        if keys:
+            marks = ",".join("?" * len(keys))
+            parts.append(f"""EXISTS (SELECT 1 FROM gallery_sources g WHERE g.source_id=s.id AND g.canonical_url IN ({marks}))""")
+            parts.append(f"""EXISTS (SELECT 1 FROM gallery_aliases a WHERE a.source_id=s.id AND a.url IN ({marks}))""")
+            args.extend([*keys, *keys])
+            parts.extend(["s.url ILIKE ?"] * len(keys))
+            args.extend(_contains(key) for key in keys)
+        clauses.append("(" + " OR ".join(parts) + ")")
     if category:
         clauses.append("s.category=?"); args.append(category)
     if gallery == "none":
