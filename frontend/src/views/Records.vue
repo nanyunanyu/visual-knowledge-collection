@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ElMessage, ElMessageBox, type TableInstance } from "element-plus";
 import { MagicStick } from "@element-plus/icons-vue";
-import { api, statusText, statusType, visionLabels, type Annotation, type Data, type ReviewVisionJob, type VisionResult, type VisionState } from "../api";
+import { api, JobFailed, waitForJob, statusText, statusType, visionLabels, type Annotation, type Data, type ReviewVisionJob, type VisionResult, type VisionState } from "../api";
 const props = defineProps<{ qualityOnly?: boolean }>();
 const route = useRoute();
 const data = ref<{items: Data[]; total: number; vision_eligible: number}>({ items: [], total: 0, vision_eligible: 0 });
@@ -85,13 +85,18 @@ async function stopVision() {
 function open(row: Data) { record.value = { ...row }; suggestion.value = null; for (const key of Object.keys(form) as (keyof typeof form)[]) form[key] = row[key] || ""; for (const key of Object.keys(license) as (keyof typeof license)[]) (license as any)[key] = row[key] ?? (key === "usage_scope" ? "internal_research" : ["license_verified", "quality_override_confirmed"].includes(key) ? false : ""); detailOpen.value = true; }
 async function saveText() { if (!record.value) return; saving.value = true; try { await api(`/records/${encodeURIComponent(record.value.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) }); ElMessage.success("标注已保存"); await load(); } catch (e) { ElMessage.error((e as Error).message); } finally { saving.value = false; } }
 async function review(next: "approved" | "rejected" | "pending") { if (!record.value) return; saving.value = true; try { await api(`/records/${encodeURIComponent(record.value.id)}/review`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...license, status: next }) }); ElMessage.success(next === "approved" ? "记录已通过审核" : next === "rejected" ? "记录已拒绝" : "记录已退回待复核"); await load(); } catch (e) { ElMessage.error((e as Error).message); } finally { saving.value = false; } }
-async function generate() {
+const visionJobStorage = "workbench.record-vision";
+const generationPolling = new AbortController();
+async function generate(existing?: { id: string; recordId: string }) {
   if (!record.value) return;
   const current = record.value;
   const previous = { ...form };
   generating.value = true;
   try {
-    const result = await api<VisionResult>(`/records/${encodeURIComponent(current.id)}/generate`, { method: "POST" });
+    const id = existing?.id || (await api<{ job_id: string }>(`/records/${encodeURIComponent(current.id)}/generate`, { method: "POST" })).job_id;
+    sessionStorage.setItem(visionJobStorage, JSON.stringify({ id, recordId: current.id }));
+    const result = await waitForJob<VisionResult>(id, generationPolling.signal);
+    sessionStorage.removeItem(visionJobStorage);
     if (detailOpen.value && record.value === current) {
       current.vision_state = result.vision_state;
       current.vision_note = result.vision_note;
@@ -105,10 +110,24 @@ async function generate() {
       if (result.discarded) ElMessage.info("记录已由人工更新，本次 AI 结果未采纳");
     }
     await load();
-  } catch (e) { ElMessage.error((e as Error).message); }
-  finally { generating.value = false; }
+  } catch (e) {
+    if (e instanceof JobFailed) sessionStorage.removeItem(visionJobStorage);
+    if ((e as Error).name !== "AbortError") ElMessage.error((e as Error).message);
+  } finally { generating.value = false; }
 }
 function useSuggestion() { if (suggestion.value) Object.assign(form, suggestion.value); suggestion.value = null; }
+onMounted(async () => {
+  const saved = sessionStorage.getItem(visionJobStorage);
+  if (!saved) return;
+  const task = JSON.parse(saved) as { id: string; recordId: string };
+  try {
+    open(await api(`/records/${encodeURIComponent(task.recordId)}`));
+    await generate(task);
+  } catch {
+    sessionStorage.removeItem(visionJobStorage);
+  }
+});
+onUnmounted(() => generationPolling.abort());
 watch(filters, () => { page.value = 1; }, { flush: "sync" });
 watch(query, () => { clearSelection(); void load(); }, { immediate: true });
 function syncPolling() {
@@ -152,7 +171,7 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
       <el-table ref="table" v-loading="loading" :data="data.items" row-key="id" height="100%" scrollbar-always-on class="clickable" @row-click="open" @selection-change="selected = $event">
         <el-table-column v-if="!qualityOnly" type="selection" width="46" :selectable="canSelect" />
         <el-table-column prop="id" label="ID" width="130" show-overflow-tooltip/>
-        <el-table-column label="图片" width="110"><template #default="{ row }"><img class="table-thumb" :src="`/api/images/${encodeURIComponent(row.id)}`" :alt="row.file" loading="lazy"/></template></el-table-column>
+        <el-table-column label="图片" width="110"><template #default="{ row }"><img class="table-thumb" :src="`/api/v1/images/${encodeURIComponent(row.id)}`" :alt="row.file" loading="lazy"/></template></el-table-column>
         <el-table-column prop="discipline" label="大类" min-width="120"/><el-table-column prop="subfield" label="学科" min-width="100"/>
         <el-table-column prop="image_type" label="图像类型" min-width="110"/><el-table-column prop="knowledge_point" label="知识点" min-width="230" show-overflow-tooltip/>
         <el-table-column label="图片检查" width="106"><template #default="{ row }"><el-tag :type="statusType[row.quality]">{{ statusText[row.quality] || row.quality }}</el-tag></template></el-table-column>
@@ -168,8 +187,8 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
     <el-pagination v-if="data.total > pageSize" v-model:current-page="page" :page-size="pageSize" :total="data.total" :pager-count="5" layout="prev, pager, next" class="records-pagination"/>
   </section>
   <el-dialog v-model="detailOpen" :title="record ? `${record.id} · ${record.file}` : '记录详情'" width="min(980px, calc(100vw - 32px))" align-center class="workspace-dialog">
-    <template v-if="record"><div class="review-layout"><div class="review-image-wrap"><img class="review-image" :src="`/api/images/${encodeURIComponent(record.id)}`" :alt="record.file"/><div class="quality-card"><b>图片质量检查</b><el-tag :type="statusType[record.quality]">{{ statusText[record.quality] || record.quality }}</el-tag><p>{{ record.quality_note || "—" }}</p></div><div class="quality-card"><b>导出许可门槛</b><el-tag :type="record.license_verified && record.license ? 'success' : 'warning'">{{ record.license_verified && record.license ? "许可已核验" : "待补全许可" }}</el-tag><p>只有审核通过且许可已核验的记录才能导出。</p></div></div>
-      <div class="review-form"><div class="section-heading"><div><h2>图文标注</h2><p>固定 7 列导出格式；文本用中文。</p></div><div class="review-heading-actions"><el-button v-if="jobRunning" type="danger" plain :loading="stopping" @click="stopVision">停止识别</el-button><el-button :icon="MagicStick" :loading="generating" :disabled="record.quality === 'reject' || ['unrelated','uncertain'].includes(record.vision_state)" @click="generate">AI 生成建议</el-button></div></div>
+    <template v-if="record"><div class="review-layout"><div class="review-image-wrap"><img class="review-image" :src="`/api/v1/images/${encodeURIComponent(record.id)}`" :alt="record.file"/><div class="quality-card"><b>图片质量检查</b><el-tag :type="statusType[record.quality]">{{ statusText[record.quality] || record.quality }}</el-tag><p>{{ record.quality_note || "—" }}</p></div><div class="quality-card"><b>导出许可门槛</b><el-tag :type="record.license_verified && record.license ? 'success' : 'warning'">{{ record.license_verified && record.license ? "许可已核验" : "待补全许可" }}</el-tag><p>只有审核通过且许可已核验的记录才能导出。</p></div></div>
+      <div class="review-form"><div class="section-heading"><div><h2>图文标注</h2><p>固定 7 列导出格式；文本用中文。</p></div><div class="review-heading-actions"><el-button v-if="jobRunning" type="danger" plain :loading="stopping" @click="stopVision">停止识别</el-button><el-button :icon="MagicStick" :loading="generating" :disabled="record.quality === 'reject' || ['unrelated','uncertain'].includes(record.vision_state)" @click="generate()">AI 生成建议</el-button></div></div>
         <div v-if="record.vision_state && record.vision_state !== 'not_applicable'" class="vision-status" aria-live="polite">
           <b>AI 处理：{{ visionLabels[record.vision_state as VisionState] }}</b><p v-if="record.vision_note">识别依据：{{ record.vision_note }}</p>
           <el-alert v-if="record.vision_error" :title="record.vision_error" type="error" :closable="false" />

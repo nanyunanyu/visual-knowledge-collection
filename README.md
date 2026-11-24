@@ -2,26 +2,70 @@
 
 本项目提供自主探索公开图库、定期增量采集、按来源采集、本地样例导入、视觉模型辅助标注、专家复核、许可追溯和 7 列 CSV + 图片 ZIP 导出。
 
-## 启动
+## 本地启动
 
-需要 Python 3.11+ 和 Node.js 20+。
+需要 Docker Compose。PostgreSQL 使用本地已有的 `postgres:16-bookworm` 镜像，监听 `127.0.0.1:15432`。仓库根目录下运行：
+
+```bash
+docker compose up -d --build --wait
+```
+
+工作台入口为 `http://127.0.0.1:18080`。如已有 `backend/.env`，Compose 读取其中的模型配置。新环境可以复制 `backend/.env.example`，或在工作台设置页配置模型。数据库和 Redis 使用命名卷。API、采集和视觉进程共享 `data/images/` 与 `data/.secrets/`。重启服务时保留这两个目录和命名卷。
+
+### 运行结构
+
+- FastAPI 启动 4 个 HTTP 进程。HTTP 路由位于 `backend/app/api/`，通过业务服务调用采集、图库、审核和配置模块。
+- 采集 Worker 有 4 个执行槽。它处理手选来源、图库发现、续采和入库前的相关性筛查。通过筛查的图片与后续视觉生成任务在同一事务内入库。
+- 视觉 Worker 有 2 个执行槽。它处理图片生成、人工触发的复核和失败补跑。
+- Beat 调度维护 Worker。业务写入与待投递任务同一事务提交，维护 Worker 将任务投递到 Redis 并检查超时租约。重复消息由 PostgreSQL 的任务状态和执行序号去重。中断的付费调用进入失败状态供手动重试。已经保存断点且本轮尚未发起外部模型调用的图库任务可自动恢复。
+- SQLAlchemy 管理 PostgreSQL 事务和连接池。Alembic 独立升级数据库。采集和审核相关的查询与写入由各业务模块及 `backend/app/repositories/` 管理。图像落盘与采集审计由共享入库服务处理。
+
+### 回归测试
 
 ```bash
 python3 -m venv backend/.venv
-backend/.venv/bin/pip install -e backend
-cp backend/.env.example backend/.env
-backend/.venv/bin/uvicorn app:app --app-dir backend --reload --host 127.0.0.1 --port 8001
+backend/.venv/bin/pip install -e 'backend[test]'
+docker compose up -d postgres
+docker compose exec -T postgres createdb -U workbench visual_knowledge_test
+TEST_DATABASE_URL=postgresql://workbench:workbench-local-dev@127.0.0.1:15432/visual_knowledge_test \
+  backend/.venv/bin/pytest -q backend/tests
+npm --prefix frontend ci
+npm --prefix frontend run build
 ```
 
-另开终端：
+测试会为用例创建独立 PostgreSQL schema。并发验收使用独立 Compose 项目及离线模型响应，可与正式本地工作台并行运行。
 
 ```bash
-cd frontend
-npm install
-npm run dev
+docker compose -p visual-knowledge-acceptance -f compose.yaml -f deploy/compose.acceptance.yaml up -d --build --wait
+DATABASE_URL=postgresql://workbench:workbench-local-dev@127.0.0.1:25432/visual_knowledge_acceptance \
+  PYTHONPATH=backend backend/.venv/bin/python scripts/check_concurrency.py
+docker compose -p visual-knowledge-acceptance -f compose.yaml -f deploy/compose.acceptance.yaml down
 ```
 
-在浏览器打开 Vite 显示的本地地址。首页导入 `多学科视觉知识_1117(1).zip`，即可查看样例记录。
+### 从旧版 SQLite 切换
+
+先停止使用 SQLite 的旧版服务和采集脚本。以下命令从仓库根目录执行。`--dry-run` 会用空的演练数据库验证整个导入事务并回滚。
+
+```bash
+umask 077
+mkdir -p data/backups
+backup=$(mktemp -d "$PWD/data/backups/cutover-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+export PYTHONPATH="$PWD/backend"
+backend/.venv/bin/python -m app.commands.migrate_sqlite "$backup/app.db" \
+  --backup-from data/app.db --backup-only
+cp -Rp data/images data/.secrets "$backup/"
+
+# 先升级空的目标库，再导入备份。
+docker compose up -d postgres
+docker compose run --rm --build --no-deps migrations
+export DATABASE_URL=postgresql://workbench:workbench-local-dev@127.0.0.1:15432/visual_knowledge
+backend/.venv/bin/python -m app.commands.migrate_sqlite "$backup/app.db" --data-dir "$backup"
+docker compose up -d --build --wait
+```
+
+导入程序校验 SQLite 完整性、图片路径和加密配置，逐表比对 PostgreSQL 数据，并记录快照摘要。重复导入同一快照会返回 `already_imported`。
+
+切换后如需回到 SQLite，先停止新工作台及后台 Worker，并保留 PostgreSQL 卷及其切换后写入。若已有新写入，切回前需先核对并同步这些变化。将切换备份中的 `app.db`、`images/` 和 `.secrets/` 放到旧版工作区的 `data/`，再用切换前的代码启动旧版服务。已生成的切换备份包含 `legacy-code.tar.gz` 和 `SHA256SUMS`。
 
 ## 自主探索与每周续采
 
@@ -69,21 +113,16 @@ VISION_MODEL=your-vision-model
 - 保留 JSON 翻页上限和请求间隔。采集器限制域名、跳转次数和响应大小，默认禁止私网/非公网地址（可用 `collector.allow_private_hosts` 为内网镜像单独开启）；需要登录、验证码或付费的来源在无凭据时记录硬失败原因，不尝试绕过访问控制。
 - 许可核验是导出前置条件：未核验记录不会进入正式 7 列 CSV，授权判断从采集入口前移到复核与导出闸门。
 - 内置执行器支持公开 HTML（含 `srcset`、`og:image`、`<a>` 直链兜底）、模型声明的 `json_list` 分页接口与 `sitemap.xml`，均只解析 JSON/XML 结构，不执行模型生成的任意代码。PDF、压缩包、HF/云桶等仍需后续实现固定适配器；不支持的响应类型记为 `partial` 事件而不终止整批。
-- Codex CLI 需安装在运行 FastAPI 的同一环境中。配置页的连接检查只验证模型 API，不验证 Codex CLI 能否运行批次，也不会在保存时自动发起模型调用。
-- Codex CLI 由本机后端以只读 sandbox 启动，Worker 使用经过校验的适配规则。自主探索保存搜索轮次、候选和当前结果页，图库续采保存分页断点。后端重启可恢复自主探索和续采任务。中断的旧批次复核、手选来源任务和单独发起的图库重新验证可手动重试。
-- 本地元数据保存在 `data/app.db`，图片保存在 `data/images/`。两者均已加入 `.gitignore`。
+- Codex CLI 随镜像安装，由采集 Worker 启动。配置页的连接检查只验证模型 API，不验证 Codex CLI 能否运行批次，也不会在保存时自动发起模型调用。
+- Codex CLI 由采集 Worker 以只读 sandbox 启动，Worker 使用经过校验的适配规则。自主探索保存搜索轮次、候选和当前结果页，图库续采保存分页断点。维护 Worker 根据断点和任务状态恢复自主探索和续采。中断的旧批次复核、手选来源任务和单独发起的图库重新验证可手动重试。
+- 运行时元数据保存在 PostgreSQL 中，原图保存在 `data/images/`。旧版 `data/app.db` 可用作迁移源。
 
 ## API
 
-- `POST /api/batches/discovery`（`name`、`discipline`、`topic`、`target_sources`）, `POST /api/config/discovery/search-check`, `GET/POST /api/config/discovery`
-- `POST /api/sources/{id}/run`（`revalidate`、`discipline`）, `PATCH /api/sources/{id}/schedule`（`paused`）
-- `GET /api/dashboard`, `GET /api/batches`, `GET /api/records`（支持 `vision_state` 筛选及分页）
-- `GET /api/sources`（`limit`、`offset` 和 `manual_available`）, `POST /api/sources/import`（multipart `file`，Excel）, `PATCH /api/sources/{id}`（`extra_hosts`、`access_policy`）
-- `GET/POST /api/config/collector`（`policy`、`allow_private_hosts`、`max_pages`、`max_image_mib`、`resolution_mode`、`custom_long_edge`、`custom_short_edge`）, `POST /api/sources/{id}/credentials`（加密保存会话 Cookie/请求头）
-- `POST /api/config/agent`, `POST /api/config/vision`, `POST /api/config/{kind}/models`, `POST /api/config/{kind}/test`
-- `POST /api/batches/from-sources`, `GET /api/batches/{id}/sources`（`source_offset`、`candidate_offset`，含 AI 任务统计）, `POST /api/batches/{id}/cancel`, `POST /api/batches/{id}/sources/{source_id}/retry`, `POST /api/batches/{id}/vision/retry`, `POST /api/batches/{id}/vision/recheck`
-- `POST /api/import`（multipart `file`）
-- `GET /api/records/{id}`, `PATCH /api/records/{id}`
-- `POST /api/records/{id}/review`, `POST /api/records/{id}/generate`
-- `POST /api/records/vision/jobs`（按记录 ID 或筛选条件提交）, `GET /api/records/vision/job`（查看最近一次任务）
-- `GET /api/export/{batch_id}`
+新版前端使用 `/api/v1`。旧版 `/api` 保留一版兼容期。
+
+- `POST /api/v1/batches` 接收 `kind: "manual"` 或 `kind: "discovery"`。前者提交 `source_ids`，后者提交学科、主题、来源目标和图片目标。
+- `POST /api/v1/records/{id}/generate` 以及批次和审核任务提交返回 `202`。使用 `GET /api/v1/jobs/{id}` 查看状态和结果，使用 `GET /api/v1/jobs` 按批次、来源、记录或任务类型查找任务。
+- `GET /api/v1/dashboard`、`GET /api/v1/batches/{id}/sources`、`GET /api/v1/records` 分别提供仪表板、批次详情和分页审核记录。
+- `GET /api/v1/settings` 提供采集和模型配置摘要。`/api/v1/settings/discovery/search-check` 检查搜索配置。
+- `POST /api/v1/import` 接收图片与 CSV 的 ZIP，`POST /api/v1/sources/import` 接收来源 Excel。`GET /api/v1/export/{batch_id}` 下载已审核且许可已核验的记录。

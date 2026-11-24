@@ -1,0 +1,35 @@
+x-acceptance: &acceptance
+  environment:
+    DATABASE_URL: postgresql://workbench:${WORKBENCH_DB_PASSWORD:-workbench-local-dev}@postgres/visual_knowledge_acceptance
+    AGENT_API_BASE_URL: https://acceptance.example/v1
+    AGENT_API_KEY: acceptance
+    AGENT_MAIN_MODEL: acceptance
+    AGENT_SUB_MODEL: acceptance
+    VISION_API_BASE_URL: https://acceptance.example/v1
+    VISION_API_KEY: acceptance
+    VISION_MODEL: acceptance
+  volumes:
+    - acceptance_images:/workbench/data/images
+    - acceptance_secrets:/workbench/data/.secrets
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: visual_knowledge_acceptance
+    ports: !override
+      - '127.0.0.1:25432:5432'
+  frontend:
+    ports: !override
+      - '127.0.0.1:28080:80'
+  api: *acceptance
+  migrations: *acceptance
+  beat: *acceptance
+  maintenance: *acceptance
+  collector:
+    <<: *acceptance
+    command: [celery, -A, backend.tests.acceptance_worker, worker, -Q, collection, -c, '4', -l, INFO]
+  vision:
+    <<: *acceptance
+    command: [celery, -A, backend.tests.acceptance_worker, worker, -Q, vision, -c, '2', -l, INFO]
+volumes:
+  acceptance_images:
+  acceptance_secrets:

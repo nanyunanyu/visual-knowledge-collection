@@ -105,6 +105,14 @@ def test_search_requires_real_tool_and_invalidates_on_model_change(gallery, monk
     assert not client.get("/api/config/discovery").json()["search_verified"]
 
 
+def _drain_generated_jobs(batch_id):
+    from app.jobs import repository, service
+
+    queued = repository.list_jobs(limit=100, offset=0, batch_id=batch_id, kind="vision_auto", status="queued")["items"]
+    for job in queued:
+        service.execute(job["id"], heartbeat=False)
+
+
 def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, monkeypatch):
     add_page, requests, annotation_calls, adapter_calls, _, images = gallery
     add_page(COLLECTION, [1, 2, 3])
@@ -116,6 +124,8 @@ def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, 
     assert result["status"] == "completed", result
     assert [c["state"] for c in result["discovery"]["candidates"]] == ["succeeded", "duplicate", "succeeded"]
     assert [task["collected_count"] for task in result["sources"]] == [3, 0, 3]
+    assert not annotation_calls
+    _drain_generated_jobs(batch_id)
     assert len(adapter_calls) == 0 and len(annotation_calls) == 6
     assert requests.count("https://gallery.example/assets/1.png") == 1
     first = result["discovery"]["candidates"][0]["source_id"]
@@ -143,6 +153,7 @@ def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, 
     assert incremental["sources"][0]["duplicate_count"] == 1
     assert incremental["vision"]["counts"]["generation_pending"] == 1
     assert not any(url.endswith(("/1.png", "/2.png", "/3.png")) for url in requests)
+    _drain_generated_jobs(run.json()["id"])
     assert len(annotation_calls) == 7
 
     run = client.post(f"/api/sources/{first}/run", json={})
@@ -371,8 +382,16 @@ def test_failed_source_retries_inside_the_same_batch(gallery, monkeypatch):
     add_page, _, _, _, _, _ = gallery
     add_page(COLLECTION, [1, 2, 3, 4, 5])
     monkeypatch.setattr(backend.vision, "_vision_call", lambda *_args, **_kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
+    from app.jobs import repository, service
+
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
-    assert discovery.work_once(Event())
+
+    def run_queued():
+        jobs = repository.list_jobs(limit=10, offset=0, batch_id=batch_id, status="queued")["items"]
+        assert len(jobs) == 1
+        service.execute(jobs[0]["id"], heartbeat=False)
+
+    run_queued()
     source_id = _detail(batch_id)["sources"][0]["source_id"]
     monkeypatch.setattr(backend.vision, "_vision_call", lambda *_args, **_kwargs: VISION_RELATED)
 
@@ -387,7 +406,7 @@ def test_failed_source_retries_inside_the_same_batch(gallery, monkeypatch):
         assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
         job = db.execute("SELECT retry_only,state FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()
         assert (job["retry_only"], job["state"]) == (1, "queued")
-    assert discovery.work_once(Event())
+    run_queued()
     task = _detail(batch_id)["sources"][0]
     assert task["status"] == "succeeded", task
     assert task["collected_count"] == 5
@@ -586,6 +605,7 @@ def test_collection_and_incremental_skip_unrelated_images_before_writing_records
     assert discovery.work_once(Event())
     detail = _detail(batch_id)
     source_id = detail["sources"][0]["source_id"]
+    _drain_generated_jobs(batch_id)
     assert detail["sources"][0]["collected_count"] == 4 and len(annotation_calls) == 4
     assert all(context["topic"] == "坐标系" for context, _ in cases)
     assert len([1 for _, stage in cases if stage == "recognition_sample"]) == 0
@@ -595,6 +615,7 @@ def test_collection_and_incremental_skip_unrelated_images_before_writing_records
     add_page(next_page, [4, 5, 6, 7])
     run = client.post(f"/api/sources/{source_id}/run", json={}).json()["id"]
     assert discovery.work_once(Event())
+    _drain_generated_jobs(run)
     assert _detail(run)["sources"][0]["collected_count"] == 1 and len(annotation_calls) == 5
     with backend.db.connect() as db:
         assert {row[0] for row in db.execute("SELECT file FROM records")} == {f"{i}.png" for i in [1, 2, 3, 5, 7]}
@@ -638,7 +659,7 @@ def test_resume_cancelled_discovery_keeps_failures_and_search_progress(gallery, 
     saved = [[resumed, resumed, "续搜", "数学"]]
     now = backend.db.now()
     with backend.db.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock("test")
         db.execute("UPDATE batches SET status='cancelled' WHERE id=?", (batch_id,))
         db.execute("""UPDATE gallery_jobs SET state='cancelled', search_rounds=2, empty_rounds=1, search_page=?
             WHERE batch_id=?""", (json.dumps(saved), batch_id))

@@ -27,19 +27,19 @@ async function checkSearch() {
   checkingSearch.value = true;
   searchError.value = "";
   try {
-    const result = await api<{ sources: number }>("/config/discovery/search-check", { method: "POST" });
+    const result = await api<{ sources: number }>("/settings/discovery/search-check", { method: "POST" });
     if (discovery.value) discovery.value.search_verified = true;
     ElMessage.success(`网页搜索检查通过，返回 ${result.sources} 个出处`);
   } catch (e) {
     searchError.value = (e as Error).message;
-    discovery.value = await api("/config/discovery").catch(() => discovery.value);
+    discovery.value = await api("/settings/discovery").catch(() => discovery.value);
   } finally { checkingSearch.value = false; }
 }
 async function saveSchedule() {
   if (!discovery.value) return;
   savingSchedule.value = true;
   try {
-    discovery.value = await api("/config/discovery", {
+    discovery.value = await api("/settings/discovery", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ weekly_enabled: discovery.value.weekly_enabled }),
     });
@@ -55,7 +55,7 @@ function applyProfile(kind: Kind, profile: Data) {
 async function load() {
   loading.value = true;
   try {
-    const loaded = await api<Data>("/config");
+    const loaded = await api<Data>("/settings");
     state.value = loaded;
     discovery.value = loaded.discovery;
     applyProfile("agent", loaded.agent);
@@ -105,7 +105,7 @@ async function configure(kind: Kind, action: Action) {
   const suffix = action === "save" ? "" : `/${action}`;
   pending.value[kind] = action;
   try {
-    const result = await api<Data>(`/config/${kind}${suffix}`, {
+    const result = await api<Data>(`/settings/${kind}${suffix}`, {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({...connection, ...fields}),
     });
@@ -118,7 +118,7 @@ async function configure(kind: Kind, action: Action) {
       ElMessage.success(result.message);
     } else {
       applyProfile(kind, result);
-      if (kind === "agent") discovery.value = await api("/config/discovery");
+      if (kind === "agent") discovery.value = await api("/settings/discovery");
       ElMessage.success("配置已保存，密钥不会回显");
     }
   } catch (e) {
@@ -143,7 +143,7 @@ async function saveCollector() {
   }
   collectorSaving.value = true;
   try {
-    collector.value = await api<CollectorConfig>("/config/collector", {
+    collector.value = await api<CollectorConfig>("/settings/collector", {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
     });
     ElMessage.success("采集策略已保存");

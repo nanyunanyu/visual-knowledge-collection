@@ -8,6 +8,10 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
   "certifi",
+  "SQLAlchemy>=2.0,<2.1",
+  "psycopg[binary]>=3.2,<4",
+  "alembic>=1.14,<2",
+  "celery[redis]>=5.5,<6",
   "fastapi>=0.115,<1",
   "uvicorn[standard]>=0.34,<1",
   "python-multipart>=0.0.20,<1",

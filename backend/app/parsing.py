@@ -479,7 +479,7 @@ def render_image_urls(entry_url: str, hosts: set[str]) -> list[str]:
         return []
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = playwright.chromium.launch(headless=True, chromium_sandbox=True)
             try:
                 images, pages = _rendered_page_urls(browser, entry_url, hosts)
                 if images:

@@ -4,17 +4,16 @@ import json
 import os
 from typing import Any, Literal
 from urllib.parse import urlparse
-from fastapi import APIRouter, HTTPException
+from .errors import BusinessError
 from pydantic import BaseModel, Field
 from . import constants
 from . import db as storage
-router = APIRouter()
 
 def _settings_cipher(create: bool = False):
     try:
         from cryptography.fernet import Fernet
     except ImportError as exc:
-        raise HTTPException(503, "缺少密钥加密依赖，请重新安装 backend 依赖") from exc
+        raise BusinessError(503, "缺少密钥加密依赖，请重新安装 backend 依赖") from exc
     path = storage.DATA_DIR / ".secrets" / "provider.key"
     if create and not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -29,7 +28,7 @@ def _settings_cipher(create: bool = False):
     try:
         return Fernet(path.read_bytes())
     except OSError as exc:
-        raise HTTPException(503, "本地密钥文件不可用") from exc
+        raise BusinessError(503, "本地密钥文件不可用") from exc
 
 def _stored_setting(key: str, default: str = "") -> str:
     with storage.connect() as db:
@@ -141,7 +140,7 @@ def _provider_base_url(value: str) -> str:
             raise ValueError
         _ = url.port
     except ValueError as exc:
-        raise HTTPException(422, "Base URL 必须是有效的 HTTP(S) API 地址，不能包含凭据、查询参数或片段") from exc
+        raise BusinessError(422, "Base URL 必须是有效的 HTTP(S) API 地址，不能包含凭据、查询参数或片段") from exc
     for endpoint in ("/chat/completions", "/responses", "/models"):
         if url.path.endswith(endpoint):
             return base_url.removesuffix(endpoint).rstrip("/")
@@ -151,7 +150,7 @@ def _save_profile(kind: str, payload: AgentSettingsInput | VisionSettingsInput) 
     current = _profile(kind)
     base_url = _provider_base_url(payload.base_url)
     if current["api_key"] and not payload.api_key.strip() and not payload.clear_api_key and not _same_provider(base_url, current["base_url"]):
-        raise HTTPException(422, "更换 Base URL 时请重新输入 API Key，避免向新地址发送旧密钥")
+        raise BusinessError(422, "更换 Base URL 时请重新输入 API Key，避免向新地址发送旧密钥")
     pairs = {"base_url": base_url}
     if kind == "agent":
         pairs.update(main_agent_model=payload.main_agent_model.strip(), sub_agent_model=payload.sub_agent_model.strip())
@@ -173,7 +172,7 @@ def _save_profile(kind: str, payload: AgentSettingsInput | VisionSettingsInput) 
 def _same_provider(base_url: str, saved_url: str) -> bool:
     try:
         return base_url == _provider_base_url(saved_url)
-    except HTTPException:
+    except BusinessError:
         return False
 
 class AgentSettingsInput(BaseModel):
@@ -197,14 +196,12 @@ class CollectorInput(BaseModel):
     custom_long_edge: int = Field(default=1280, ge=1, le=constants.MAX_RESOLUTION_EDGE)
     custom_short_edge: int = Field(default=720, ge=1, le=constants.MAX_RESOLUTION_EDGE)
 
-@router.get("/api/config/collector")
 def get_collector_config():
     return _collector_options()
 
-@router.post("/api/config/collector")
 def save_collector_config(payload: CollectorInput):
     if payload.custom_short_edge > payload.custom_long_edge:
-        raise HTTPException(422, "自定义分辨率的短边不能大于长边")
+        raise BusinessError(422, "自定义分辨率的短边不能大于长边")
     pairs = {key: str(value) for key, value in payload.model_dump().items()}
     pairs["allow_private_hosts"] = "1" if payload.allow_private_hosts else "0"
     with storage.connect() as db:
@@ -214,11 +211,9 @@ def save_collector_config(payload: CollectorInput):
         db.commit()
     return _collector_options()
 
-@router.post("/api/config/agent")
 def save_agent_config(payload: AgentSettingsInput):
     return _save_profile("agent", payload)
 
-@router.post("/api/config/vision")
 def save_vision_config(payload: VisionSettingsInput):
     return _save_profile("vision", payload)
 
@@ -229,6 +224,6 @@ def _event(batch_id: str, source_id: str | None, stage: str, status: str, detail
                    (batch_id, source_id, stage, status, detail[:2000], storage.now()))
         if source_id:
             progress = {"adapter": 5, "validation": 20, "collect": 60, "vision": 85, "complete": 100}.get(stage, 0)
-            db.execute("UPDATE batch_sources SET stage=?,status=?,error=?,progress=MAX(progress,?),updated_at=? WHERE batch_id=? AND source_id=?",
+            db.execute("UPDATE batch_sources SET stage=?,status=?,error=?,progress=GREATEST(progress,?),updated_at=? WHERE batch_id=? AND source_id=?",
                        (stage, source_status or status, detail[:2000] if status in {"failed", "partial", "no_images"} else "", progress, storage.now(), batch_id, source_id))
         db.commit()

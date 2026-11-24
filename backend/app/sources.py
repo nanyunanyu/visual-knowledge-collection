@@ -4,12 +4,12 @@ import hashlib
 import io
 import json
 from openpyxl import load_workbook
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from .errors import BusinessError
 from pydantic import BaseModel, Field
 from . import discovery
 from . import db as storage
+from .repositories import gallery as gallery_store
 from . import settings as config_store
-router = APIRouter()
 
 class SourcePatchInput(BaseModel):
     extra_hosts: str = Field(default="", max_length=1000)
@@ -25,14 +25,13 @@ _COLLECTED_SOURCE = """EXISTS (SELECT 1 FROM records r JOIN provenance p ON p.re
 
 _GALLERY_FILTERS = {"ready", "validated", "testing", "failed", "legacy", "alias", "none"}
 
-@router.get("/api/sources")
 def list_sources(q: str = "", category: str = "", limit: int = 100, offset: int = 0,
                  manual_available: bool = False, gallery: str = "", collected: str = ""):
     limit = min(max(limit, 1), 500)
     if gallery and gallery not in _GALLERY_FILTERS:
-        raise HTTPException(422, "未知的图库状态")
+        raise BusinessError(422, "未知的图库状态")
     if collected and collected not in {"yes", "no"}:
-        raise HTTPException(422, "未知的采集状态")
+        raise BusinessError(422, "未知的采集状态")
     clauses, args = ["s.deleted_at=''"], []
     if q:
         clauses.append("(s.name LIKE ? OR s.disciplines LIKE ? OR s.image_types LIKE ? OR s.license LIKE ?)")
@@ -62,18 +61,17 @@ def list_sources(q: str = "", category: str = "", limit: int = 100, offset: int 
             FROM sources s""" + where + " ORDER BY s.category,s.name,s.id LIMIT ? OFFSET ?", [*args, limit, max(offset, 0)]).fetchall()
         categories = [r[0] for r in db.execute("SELECT DISTINCT category FROM sources WHERE deleted_at='' AND category!='' ORDER BY category")]
         items = [storage.row_dict(r) for r in rows]
-        galleries = discovery.source_summaries(db, [item["id"] for item in items])
+        galleries = gallery_store.source_summaries(db, [item["id"] for item in items])
     for item in items:
         item["gallery"] = galleries.get(item["id"])
         item["has_been_collected"] = item["collected_count"] > 0
     return {"items": items, "total": total, "categories": categories}
 
-@router.get("/api/sources/{source_id}/duplicates")
 def source_duplicates(source_id: str, limit: int = 100, offset: int = 0):
     limit = min(max(limit, 1), 500)
     with storage.connect() as db:
         if not db.execute("SELECT 1 FROM sources WHERE id=?", (source_id,)).fetchone():
-            raise HTTPException(404, "来源不存在")
+            raise BusinessError(404, "来源不存在")
         rows = db.execute("""SELECT o.sha256,o.batch_id,o.image_url,o.created_at,o.first_record_id,
             r.batch_id AS first_batch_id,p.source_name AS first_source_name
             FROM image_observations o LEFT JOIN records r ON r.id=o.first_record_id
@@ -83,21 +81,19 @@ def source_duplicates(source_id: str, limit: int = 100, offset: int = 0):
         total = db.execute("SELECT COUNT(*) FROM image_observations WHERE source_id=? AND outcome='duplicate'", (source_id,)).fetchone()[0]
     return {"items":[storage.row_dict(r) for r in rows],"total":total}
 
-@router.patch("/api/sources/{source_id}")
 def patch_source(source_id: str, payload: SourcePatchInput):
     with storage.connect() as db:
         if not db.execute("SELECT 1 FROM sources WHERE id=? AND deleted_at=''", (source_id,)).fetchone():
-            raise HTTPException(404, "来源不存在")
+            raise BusinessError(404, "来源不存在")
         db.execute("UPDATE sources SET extra_hosts=?,access_policy=?,updated_at=? WHERE id=?",
                    (payload.extra_hosts.strip(), payload.access_policy, storage.now(), source_id))
         db.commit()
     return {"ok": True, "extra_hosts": payload.extra_hosts.strip(), "access_policy": payload.access_policy}
 
-@router.post("/api/sources/{source_id}/credentials")
 def save_source_credentials(source_id: str, payload: SourceCredentialsInput):
     with storage.connect() as db:
         if not db.execute("SELECT 1 FROM sources WHERE id=? AND deleted_at=''", (source_id,)).fetchone():
-            raise HTTPException(404, "来源不存在")
+            raise BusinessError(404, "来源不存在")
     key = f"collector.creds.{source_id}"
     if payload.clear:
         with storage.connect() as db:
@@ -111,26 +107,25 @@ def save_source_credentials(source_id: str, payload: SourceCredentialsInput):
         db.commit()
     return {"configured": bool(clean or payload.cookies.strip())}
 
-@router.post("/api/sources/import")
-async def import_sources(file: UploadFile = File(...)):
+async def import_sources(file):
     filename = file.filename or "sources.xlsx"
     if not filename.lower().endswith(".xlsx"):
-        raise HTTPException(400, "请选择 .xlsx 来源表")
+        raise BusinessError(400, "请选择 .xlsx 来源表")
     data = await file.read(20 * 1024 * 1024 + 1)
     if len(data) > 20 * 1024 * 1024:
-        raise HTTPException(413, "来源表超过 20 MB")
+        raise BusinessError(413, "来源表超过 20 MB")
     try:
         workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception as exc:
-        raise HTTPException(400, f"无法读取 Excel 文件：{exc}")
+        raise BusinessError(400, f"无法读取 Excel 文件：{exc}")
     if "图源总表" not in workbook.sheetnames:
-        raise HTTPException(400, "来源表需要包含“图源总表”工作表")
+        raise BusinessError(400, "来源表需要包含“图源总表”工作表")
     sheet = workbook["图源总表"]
     values = sheet.iter_rows(values_only=True)
     headers = [str(x or "").strip() for x in next(values, ())]
     required = ["类别", "来源名称", "网址/入口", "覆盖大类", "主要学科", "图像类型", "预估规模", "许可/授权", "获取方式", "优先级", "备注"]
     if not all(name in headers for name in required):
-        raise HTTPException(400, "图源总表缺少必要列")
+        raise BusinessError(400, "图源总表缺少必要列")
     indexes = {name: headers.index(name) for name in required}
     inserted = 0
     with storage.connect() as db:

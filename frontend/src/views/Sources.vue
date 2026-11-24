@@ -19,7 +19,7 @@ async function openGallery(row: Data) {
   gallerySubject.value = row.gallery?.subject || "";
   galleryOpen.value = true;
   if (!row.gallery || gallerySubjects.value.length) return;
-  try { gallerySubjects.value = (await api("/config/discovery")).subjects; }
+  try { gallerySubjects.value = (await api("/settings/discovery")).subjects; }
   catch (e) { ElMessage.error((e as Error).message); }
 }
 async function queueGallery(revalidate: boolean) {

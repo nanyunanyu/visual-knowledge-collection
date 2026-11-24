@@ -34,7 +34,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 import app  # noqa: E402
 from app import db as storage
-from app.records import image_quality, log_event
+from app.records import image_quality
 
 BASE = "https://bioart.niaid.nih.gov"
 SOURCE_ID = "6a494889-170f-43b4-bc7e-0f30546f8abb"
@@ -58,7 +58,6 @@ JPEG_MAGIC = b"\xff\xd8\xff"
 
 _rate_lock = threading.Lock()
 _last_request = 0.0
-_db_lock = threading.Lock()
 
 
 def now() -> str:
@@ -215,90 +214,32 @@ def save_state(path: Path, state: dict) -> None:
 
 
 def ingest_png(batch_id: str, record: dict, blob: bytes) -> str:
+    from app.collection import ingest as collected_images
+
     digest, quality, note = image_quality(blob)
     ext = detect_ext(blob, "") or ".png"
     filename = f"{record['accession'].lower()}_{slug(record['title'], str(record['id']))}{ext}"
-    record_id = hashlib.sha256(f"{batch_id}:{SOURCE_ID}:{record['png_url']}".encode()).hexdigest()[:32]
-    stored = f"{batch_id}_{record_id}_{filename}"
-    stored_path = storage.IMAGE_DIR / stored
-    with _db_lock:
-        with storage.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            ensure_source(db)
-            if db.execute("SELECT 1 FROM provenance WHERE source_url=?", (record["png_url"],)).fetchone():
-                return "known"
-            prior = db.execute("SELECT record_id FROM image_hashes WHERE sha256=?", (digest,)).fetchone()
-            if prior:
-                db.execute(
-                    """INSERT INTO image_observations(sha256,batch_id,source_id,image_url,outcome,first_record_id,created_at)
-                       VALUES(?,?,?,?,?,?,?)""",
-                    (digest, batch_id, SOURCE_ID, record["png_url"], "duplicate", prior[0], now()),
-                )
-                db.execute(
-                    "UPDATE batch_sources SET duplicate_count=duplicate_count+1 WHERE batch_id=? AND source_id=?",
-                    (batch_id, SOURCE_ID),
-                )
-                db.commit()
-                return "duplicate"
-            stored_path.write_bytes(blob)
-            try:
-                db.execute(
-                    """INSERT INTO records(id,batch_id,file,stored_file,discipline,subfield,image_type,
-                       knowledge_point,description,image_sha256,status,quality,quality_note,created_at,updated_at)
-                       VALUES(?,?,?,?,?,?,?,'待生成',?,?,'pending',?,?,?,?)""",
-                    (
-                        record_id,
-                        batch_id,
-                        filename,
-                        stored,
-                        "健康与医学",
-                        "基础医学",
-                        "示意图",
-                        caption(record),
-                        digest,
-                        quality,
-                        note,
-                        now(),
-                        now(),
-                    ),
-                )
-                db.execute(
-                    """INSERT INTO provenance(record_id,source_url,source_name,source_id,license,attribution,usage_scope,verified)
-                       VALUES(?,?,?,?,?,?,?,0)""",
-                    (
-                        record_id,
-                        record["png_url"],
-                        "NIH BioArt Source",
-                        SOURCE_ID,
-                        record["license"],
-                        attribution(record),
-                        "internal_research",
-                    ),
-                )
-                db.execute(
-                    """INSERT INTO record_vision(record_id,automatic,relevance,generation,subject,image_type)
-                       VALUES(?,1,'pending','pending','基础医学','示意图')""",
-                    (record_id,),
-                )
-                db.execute(
-                    "INSERT INTO image_hashes(sha256,record_id,first_batch_id,first_source_id,first_source_url,created_at) VALUES(?,?,?,?,?,?)",
-                    (digest, record_id, batch_id, SOURCE_ID, record["png_url"], now()),
-                )
-                db.execute(
-                    """INSERT INTO image_observations(sha256,batch_id,source_id,image_url,outcome,record_id,created_at)
-                       VALUES(?,?,?,?,?,?,?)""",
-                    (digest, batch_id, SOURCE_ID, record["png_url"], "collected", record_id, now()),
-                )
-                db.execute(
-                    """UPDATE batch_sources SET collected_count=collected_count+1,collected_bytes=collected_bytes+?,
-                       progress=MIN(99,progress+1),updated_at=? WHERE batch_id=? AND source_id=?""",
-                    (len(blob), now(), batch_id, SOURCE_ID),
-                )
-                log_event(db, record_id, "collected", f"NIH BioArt {record['accession']}")
-                db.commit()
-            except Exception:
-                stored_path.unlink(missing_ok=True)
-                raise
+    url = record["png_url"]
+    record_id = hashlib.sha256(f"{batch_id}:{SOURCE_ID}:{url}".encode()).hexdigest()[:32]
+    with storage.connect() as db:
+        db.lock(f"batch:{batch_id}", f"digest:{digest}", f"source-url:{url}")
+        ensure_source(db)
+        if db.execute("SELECT 1 FROM provenance WHERE source_url=?", (url,)).fetchone():
+            return "known"
+        prior = db.execute("SELECT record_id FROM image_hashes WHERE sha256=?", (digest,)).fetchone()
+        if prior:
+            collected_images.duplicate(db, digest=digest, batch_id=batch_id, source_id=SOURCE_ID,
+                                       source_url=url, record_id=prior[0])
+            return "duplicate"
+        collected_images.store(db, batch_id=batch_id, source_id=SOURCE_ID, source_url=url,
+            source_name="NIH BioArt Source", license_name=record["license"], record_id=record_id,
+            filename=filename, blob=blob, digest=digest, quality=quality, quality_note=note,
+            discipline="健康与医学", subject="基础医学", image_type="示意图", description=caption(record),
+            attribution=attribution(record), event=f"NIH BioArt {record['accession']}")
+        db.execute("""INSERT INTO record_vision(record_id,automatic,relevance,generation,subject,image_type)
+            VALUES(?,1,'pending','pending','基础医学','示意图')""", (record_id,))
+        db.execute("""UPDATE batch_sources SET progress=LEAST(99,progress+1),updated_at=?
+            WHERE batch_id=? AND source_id=?""", (now(), batch_id, SOURCE_ID))
     return "collected"
 
 
@@ -367,7 +308,7 @@ def _process_id(bioart_id: int, out: Path, batch_id: str | None) -> tuple[int, s
 def start_batch(existing_id: str | None = None) -> str:
     batch_id = existing_id or str(uuid4())
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock(f"batch:{batch_id}", f"source:{SOURCE_ID}")
         ensure_source(db)
         known = db.execute("SELECT id FROM batches WHERE id=?", (batch_id,)).fetchone()
         if known:

@@ -9,19 +9,21 @@ from typing import Any
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 from urllib.parse import urlparse
-from fastapi import APIRouter, HTTPException
+from .errors import BusinessError
 from pydantic import BaseModel, Field
 from . import constants, fetch, agent, parsing, records, vision, discovery, workers
 from . import db as storage
+from .repositories import gallery as gallery_store
+from .collection import ingest as collected_images
+from .repositories import vision as vision_store
+from .jobs import repository as jobs
 from . import settings as config_store
-router = APIRouter()
 
 class SourceBatchInput(BaseModel):
     name: str = Field(default="", max_length=200)
     source_ids: list[str] = Field(min_length=1)
     target_images: int = Field(default=0, ge=0, le=1_000_000)
 
-@router.get("/api/batches")
 def list_batches():
     with storage.connect() as db:
         rows = db.execute("""SELECT b.*,COUNT(r.id) AS total,
@@ -181,10 +183,11 @@ def _source_task(batch_id: str, source_id: str):
         vision_empty = 0
         target_met = False
         for index, image_url in enumerate(candidates):
-            with storage.connect() as db: batch_state=db.execute("SELECT status FROM batches WHERE id=?",(batch_id,)).fetchone()
-            if batch_state and storage.image_target_reached(db, batch_id):
-                target_met = True
-                break
+            with storage.connect() as db:
+                batch_state = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
+                if batch_state and storage.image_target_reached(db, batch_id):
+                    target_met = True
+                    break
             if not batch_state or batch_state[0]=="cancelled":
                 config_store._event(batch_id,source_id,"cancel","cancelled","批次已取消，停止当前来源采集")
                 return
@@ -207,21 +210,22 @@ def _source_task(batch_id: str, source_id: str):
                 if ext not in constants.ALLOWED_IMAGES: ext = ".jpg" if mime == "image/jpeg" else ".png"
                 filename = re.sub(r"[^\w.-]", "_", filename)[:100] or f"image-{index+1}{ext}"
                 record_id = hashlib.sha256(f"{batch_id}:{source_id}:{resolved}".encode()).hexdigest()[:32]
-                stored = f"{batch_id}_{record_id}_{filename}"
                 with storage.connect() as db:
                     known_digest = db.execute("SELECT 1 FROM image_hashes WHERE sha256=?", (digest,)).fetchone()
                 recognition = None if known_digest else vision._screen_image(blob, context, settings, stage="recognition_screen")
                 with storage.connect() as db:
-                    db.execute("BEGIN IMMEDIATE")
+                    db.lock(f"batch:{batch_id}", f"digest:{digest}")
                     if db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()[0] == "cancelled":
                         db.execute("UPDATE batch_sources SET status='cancelled',stage='cancelled',updated_at=? WHERE batch_id=? AND source_id=?",
                                    (storage.now(), batch_id, source_id))
                         return
+                    if storage.image_target_reached(db, batch_id):
+                        target_met = True
+                        break
                     prior = db.execute("SELECT record_id FROM image_hashes WHERE sha256=?", (digest,)).fetchone()
                     if prior:
-                        db.execute("INSERT INTO image_observations(sha256,batch_id,source_id,image_url,outcome,first_record_id,created_at) VALUES(?,?,?,?,?,?,?)",
-                                   (digest,batch_id,source_id,resolved,"duplicate",prior["record_id"],storage.now()))
-                        db.execute("UPDATE batch_sources SET duplicate_count=duplicate_count+1 WHERE batch_id=? AND source_id=?",(batch_id,source_id))
+                        collected_images.duplicate(db, digest=digest, batch_id=batch_id, source_id=source_id,
+                                                   source_url=resolved, record_id=prior["record_id"])
                         db.commit()
                         continue
                     if vision._vision_miss(recognition, context["subject"]):
@@ -231,21 +235,19 @@ def _source_task(batch_id: str, source_id: str):
                         unrelated += 1
                         db.commit()
                         continue
-                    (storage.IMAGE_DIR/stored).write_bytes(blob)
                     subject = recognition["subject"]
-                    db.execute("INSERT INTO records(id,batch_id,file,stored_file,discipline,subfield,image_type,knowledge_point,description,image_sha256,status,quality,quality_note,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (record_id,batch_id,filename,stored,constants.VISION_CATEGORIES[subject],subject,recognition["image_type"],
-                         "待生成","图片已通过相关性筛查，知识点待生成。",digest,"pending",quality,note,storage.now(),storage.now()))
-                    db.execute("INSERT INTO provenance(record_id,source_url,source_name,source_id,license,usage_scope,verified) VALUES(?,?,?,?,?,?,0)",(record_id,resolved,source["name"],source_id,source["license"],"internal_research"))
-                    vision._insert_screened_vision(db, record_id, recognition, context)
-                    db.execute("INSERT INTO image_hashes(sha256,record_id,first_batch_id,first_source_id,first_source_url,created_at) VALUES(?,?,?,?,?,?)",(digest,record_id,batch_id,source_id,resolved,storage.now()))
-                    db.execute("INSERT INTO image_observations(sha256,batch_id,source_id,image_url,outcome,record_id,created_at) VALUES(?,?,?,?,?,?,?)",(digest,batch_id,source_id,resolved,"collected",record_id,storage.now()))
-                    db.execute("UPDATE batch_sources SET collected_bytes=collected_bytes+?,collected_count=collected_count+1 WHERE batch_id=? AND source_id=?",(len(blob),batch_id,source_id))
-                    records.log_event(db,record_id,"collected",f"适配器版本 2；来源 {source['name']}")
+                    collected_images.store(db, batch_id=batch_id, source_id=source_id, source_url=resolved,
+                        source_name=source["name"], license_name=source["license"], record_id=record_id,
+                        filename=filename, blob=blob, digest=digest, quality=quality, quality_note=note,
+                        discipline=constants.VISION_CATEGORIES[subject], subject=subject,
+                        image_type=recognition["image_type"], description="图片已通过相关性筛查，知识点待生成。",
+                        event=f"适配器版本 2；来源 {source['name']}")
+                    vision_store.insert_screened(db, record_id, recognition, context)
+                    workers.auto_vision(db, batch_id=batch_id, source_id=source_id, record_id=record_id)
                     db.commit()
                     accepted += 1
                     streak = 0
-            except HTTPException as exc:
+            except BusinessError as exc:
                 if not vision._empty_stream(exc):
                     raise
                 vision_empty += 1
@@ -272,47 +274,29 @@ def _source_task(batch_id: str, source_id: str):
         stop_note = "，达到批次图片目标后停止" if target_met else ""
         series_note = f"，连续切片抽样跳过 {series_skipped} 张" if series_skipped else ""
         config_store._event(batch_id,source_id,"collect","succeeded",f"新增 {accepted} 张，重复跳过 {duplicate_total} 张，相关性未通过 {unrelated} 张，其他跳过 {skipped} 张，拒绝访问 {denied} 张{resolution_note}{series_note}{stop_note}", source_status="running")
-        if accepted:
-            config_store._event(batch_id, source_id, "vision", "running", "开始处理已采集图片")
-            try:
-                with storage.connect() as db:
-                    ids = [row[0] for row in db.execute(f"""SELECT r.id FROM records r
-                        JOIN record_vision v ON v.record_id=r.id JOIN provenance p ON p.record_id=r.id
-                        WHERE r.batch_id=? AND p.source_id=? AND {constants.VISION_AUTO_ELIGIBLE}
-                        AND v.relevance='related' AND v.generation='pending' ORDER BY r.id""", (batch_id, source_id))]
-                for record_id in ids:
-                    with storage.connect() as db:
-                        if db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()[0] == "cancelled":
-                            break
-                    vision._process_vision(record_id, settings, mode="inline")
-            except HTTPException as exc:
-                config_store._event(batch_id, None, "vision", "warning", f"AI 处理待补跑：{exc.detail}")
-            except Exception:
-                config_store._event(batch_id, None, "vision", "warning", "AI 处理意外中断，请在批次详情补跑")
         discovery.register_legacy_source(source_id, url)
         config_store._event(batch_id,source_id,"complete","succeeded",summary)
     except Exception as exc:
-        config_store._event(batch_id,source_id,"failed","failed",str(exc.detail) if isinstance(exc, HTTPException) else str(exc))
+        config_store._event(batch_id,source_id,"failed","failed",str(exc.detail) if isinstance(exc, BusinessError) else str(exc))
     finally:
         with storage.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.lock(f"batch:{batch_id}")
             pending=db.execute("SELECT COUNT(*) FROM batch_sources WHERE batch_id=? AND status IN ('queued','running')",(batch_id,)).fetchone()[0]
             failures=db.execute("SELECT COUNT(*) FROM batch_sources WHERE batch_id=? AND status='failed'",(batch_id,)).fetchone()[0]
             db.execute("UPDATE batches SET status=CASE WHEN status='cancelled' THEN status ELSE ? END WHERE id=?",("running" if pending else ("completed_with_errors" if failures else "completed"),batch_id)); db.commit()
 
-@router.post("/api/batches/from-sources")
 def create_source_batch(payload: SourceBatchInput):
     ids = sorted(set(payload.source_ids))
     if not config_store._public_profile("agent")["configured"]:
-        raise HTTPException(503,"请先在设置页配置主 Agent 和子 Agent 模型")
+        raise BusinessError(503,"请先在设置页配置主 Agent 和子 Agent 模型")
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock(*(f"source:{source_id}" for source_id in ids))
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             placeholders = ",".join("?" for _ in chunk)
             count = db.execute(f"SELECT COUNT(*) FROM sources WHERE deleted_at='' AND id IN ({placeholders})", chunk).fetchone()[0]
             if count != len(chunk):
-                raise HTTPException(422, "所选来源中包含已删除或未知条目")
+                raise BusinessError(422, "所选来源中包含已删除或未知条目")
         for source_id in ids:
             discovery.check_manual_source(db, source_id)
         batch_id=str(uuid4()); name=payload.name.strip() or f"采集批次 {datetime.now().strftime('%Y%m%d-%H%M%S')}"
@@ -320,8 +304,7 @@ def create_source_batch(payload: SourceBatchInput):
                    (batch_id,name,storage.now(),f"手动选择 {len(ids)} 个来源","queued",payload.target_images))
         db.executemany("INSERT INTO batch_sources(id,batch_id,source_id,updated_at) VALUES(?,?,?,?)",
                        ((str(uuid4()),batch_id,source_id,storage.now()) for source_id in ids))
-        db.commit()
-    workers.start_daemon(_dispatch_batch, args=(batch_id,))
+        workers.submit(db, "manual_dispatch", scope=f"collect:{batch_id}", batch_id=batch_id)
     return {"id":batch_id,"name":name,"status":"queued","sources":len(ids)}
 
 def _dispatch_batch(batch_id: str):
@@ -387,13 +370,14 @@ def _dispatch_batch(batch_id: str):
             WHERE id=? AND status='running' AND NOT EXISTS (SELECT 1 FROM batch_sources
             WHERE batch_id=batches.id AND status IN ('queued','running'))""", (batch_id,))
 
-@router.post("/api/batches/{batch_id}/cancel")
 def cancel_batch(batch_id: str):
     with storage.connect() as db:
+        db.lock(f"batch:{batch_id}")
         row=db.execute("SELECT id FROM batches WHERE id=?",(batch_id,)).fetchone()
-        if not row: raise HTTPException(404,"未找到该批次")
+        if not row: raise BusinessError(404,"未找到该批次")
         db.execute("UPDATE batches SET status='cancelled' WHERE id=?",(batch_id,))
-        db.execute("UPDATE batch_sources SET status='cancelled',stage='cancelled',updated_at=? WHERE batch_id=? AND status='queued'",(storage.now(),batch_id)); db.commit()
+        db.execute("UPDATE batch_sources SET status='cancelled',stage='cancelled',updated_at=? WHERE batch_id=? AND status='queued'",(storage.now(),batch_id))
+        jobs.set_batch_cancelled(db, batch_id, ('manual_dispatch', 'manual_source', 'gallery_discovery', 'gallery_incremental', 'gallery_revalidate', 'vision_auto'))
     discovery.cancel_job(batch_id)
     config_store._event(batch_id,None,"cancel","cancelled","用户取消批次；当前来源请求结束后停止后续调度")
     return {"ok":True,"status":"cancelled"}
@@ -401,35 +385,36 @@ def cancel_batch(batch_id: str):
 class ResumeInput(BaseModel):
     retry_failed: bool = False
 
-@router.post("/api/batches/{batch_id}/resume")
 def resume_batch(batch_id: str, payload: ResumeInput | None = None):
     retry_failed = bool(payload and payload.retry_failed)
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock(f"batch:{batch_id}", "vision-review")
         row = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
         if not row:
-            raise HTTPException(404, "未找到该批次")
+            raise BusinessError(404, "未找到该批次")
         if row["status"] != "cancelled":
-            raise HTTPException(409, "只有已取消的批次可以恢复")
+            raise BusinessError(409, "只有已取消的批次可以恢复")
         kind = discovery.resume_cancelled_batch(db, batch_id, retry_failed=retry_failed)
-        db.commit()
-    if kind == "manual":
-        workers.start_daemon(_dispatch_batch, args=(batch_id,))
+        if kind == "manual":
+            workers.submit(db, "manual_dispatch", scope=f"collect:{batch_id}", batch_id=batch_id)
+        else:
+            discovery.queue_existing(db, batch_id)
     detail = "已恢复被取消打断的采集，并清除失败记录后重新排队" if retry_failed else "已恢复被取消打断的采集；失败来源保持不变"
     config_store._event(batch_id, None, "resume", "queued", detail)
     return {"ok": True, "status": "queued", "retry_failed": retry_failed}
 
-@router.delete("/api/batches/{batch_id}")
 def delete_batch(batch_id: str):
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock(f"batch:{batch_id}", "vision-review")
         batch = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
         if not batch:
-            raise HTTPException(404, "未找到该批次")
+            raise BusinessError(404, "未找到该批次")
         if batch["status"] in {"queued", "running"}:
-            raise HTTPException(409, "请先取消正在运行的批次")
-        if db.execute("SELECT 1 FROM batch_vision_jobs WHERE batch_id=? AND status='running'", (batch_id,)).fetchone():
-            raise HTTPException(409, "请等待批次 AI 补跑结束后再删除")
+            raise BusinessError(409, "请先取消正在运行的批次")
+        if db.execute("SELECT 1 FROM jobs WHERE batch_id=? AND status IN ('queued','running')", (batch_id,)).fetchone():
+            raise BusinessError(409, "请等待批次后台任务结束后再删除")
+        if db.execute("SELECT 1 FROM review_vision_queue WHERE batch_id=?", (batch_id,)).fetchone():
+            raise BusinessError(409, "请等待图文审核的 AI 任务结束后再删除")
         files = [row[0] for row in db.execute("SELECT stored_file FROM records WHERE batch_id=?", (batch_id,))]
         db.execute("DELETE FROM image_observations WHERE batch_id=?", (batch_id,))
         db.execute("DELETE FROM batch_events WHERE batch_id=?", (batch_id,))
@@ -443,18 +428,17 @@ def delete_batch(batch_id: str):
             path.unlink()
     return {"ok": True}
 
-@router.get("/api/batches/{batch_id}/sources")
 def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset: int = 0):
     with storage.connect() as db:
-        db.execute("BEGIN")
+
         batch = db.execute("SELECT status,target_images FROM batches WHERE id=?", (batch_id,)).fetchone()
         if not batch:
-            raise HTTPException(404, "未找到该批次")
+            raise BusinessError(404, "未找到该批次")
         source_total, source_active = db.execute("""SELECT COUNT(*),COUNT(CASE WHEN status IN ('running','queued') THEN 1 END)
             FROM batch_sources WHERE batch_id=?""", (batch_id,)).fetchone()
         rows=db.execute("""SELECT bs.*,s.name,s.url,s.license FROM batch_sources bs JOIN sources s ON s.id=bs.source_id
             WHERE bs.batch_id=? ORDER BY s.name,bs.source_id LIMIT 100 OFFSET ?""", (batch_id,max(0, source_offset))).fetchall()
-        discovery_detail = discovery.batch_details(db, batch_id, candidate_offset)
+        discovery_detail = gallery_store.batch_details(db, batch_id, candidate_offset)
         events=db.execute("SELECT * FROM batch_events WHERE batch_id=? ORDER BY id DESC LIMIT 200",(batch_id,)).fetchall()
         counts = dict(db.execute(f"""SELECT {constants.VISION_STATE} AS state,COUNT(*) FROM records r
             JOIN record_vision v ON v.record_id=r.id WHERE r.batch_id=? AND v.automatic=1 GROUP BY state""", (batch_id,)))
@@ -478,28 +462,26 @@ def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset:
                        "can_recheck": available and recheck_count > 0,
                        "can_retry": available and any(counts.get(state) for state in constants.VISION_RETRYABLE_STATES)}}
 
-@router.post("/api/batches/{batch_id}/sources/{source_id}/retry")
 def retry_source(batch_id: str,source_id: str):
     gallery_retry = discovery.retry_batch_source(batch_id, source_id)
     if gallery_retry is not None:
         return gallery_retry
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock(f"batch:{batch_id}", "vision-review")
         if db.execute("SELECT 1 FROM batch_vision_jobs WHERE batch_id=? AND status='running'", (batch_id,)).fetchone():
-            raise HTTPException(409, "请等待批次 AI 补跑结束后再重试来源")
+            raise BusinessError(409, "请等待批次 AI 补跑结束后再重试来源")
         if db.execute("SELECT 1 FROM review_vision_queue WHERE batch_id=? LIMIT 1", (batch_id,)).fetchone():
-            raise HTTPException(409, "请等待图文审核批量 AI 处理结束后再重试来源")
+            raise BusinessError(409, "请等待图文审核批量 AI 处理结束后再重试来源")
         row=db.execute("SELECT status FROM batch_sources WHERE batch_id=? AND source_id=?",(batch_id,source_id)).fetchone()
-        if not row: raise HTTPException(404,"未找到该批次来源")
-        if row["status"]!="failed": raise HTTPException(409,"只有失败的来源任务可以重试")
+        if not row: raise BusinessError(404,"未找到该批次来源")
+        if row["status"]!="failed": raise BusinessError(409,"只有失败的来源任务可以重试")
         if not db.execute("SELECT 1 FROM sources WHERE id=? AND deleted_at=''", (source_id,)).fetchone():
-            raise HTTPException(409,"该来源已从目录删除，无法重试")
+            raise BusinessError(409,"该来源已从目录删除，无法重试")
         discovery.check_manual_source(db, source_id)
-        db.execute("UPDATE batch_sources SET status='queued',stage='queued',error='',attempts=attempts+1,updated_at=? WHERE batch_id=? AND source_id=?",(storage.now(),batch_id,source_id)); db.execute("UPDATE batches SET status='running' WHERE id=?",(batch_id,)); db.commit()
-    workers.start_daemon(_source_task, args=(batch_id,source_id))
+        db.execute("UPDATE batch_sources SET status='queued',stage='queued',error='',attempts=attempts+1,updated_at=? WHERE batch_id=? AND source_id=?",(storage.now(),batch_id,source_id)); db.execute("UPDATE batches SET status='running' WHERE id=?",(batch_id,))
+        workers.submit(db, "manual_source", scope=f"collect:{batch_id}:{source_id}", batch_id=batch_id, source_id=source_id)
     return {"ok":True,"status":"queued"}
 
-@router.get("/api/batches/{batch_id}/events")
 def batch_events(batch_id: str):
     with storage.connect() as db:
         rows = db.execute("""SELECT e.*,r.file,r.knowledge_point FROM events e JOIN records r ON r.id=e.record_id

@@ -4,15 +4,15 @@ import base64
 import io
 import json
 import re
-import sqlite3
 from typing import Literal
 from uuid import uuid4
 from PIL import Image
-from fastapi import APIRouter, HTTPException
+from .errors import BusinessError
 from . import constants, provider, records, workers
 from . import db as storage
 from . import settings as config_store
-router = APIRouter()
+from .jobs import repository as jobs
+from .repositories import vision as vision_store
 
 class _DraftProblem(Exception):
     def __init__(self, reason: str, han: int, draft: dict | None):
@@ -34,7 +34,7 @@ def _han_count(value: str) -> int:
 
 def _accept_generation(parsed: dict, vision) -> dict:
     if parsed.get("supported") is False:
-        raise HTTPException(502, "图片可见依据不足，无法生成有解析深度的知识点")
+        raise BusinessError(502, "图片可见依据不足，无法生成有解析深度的知识点")
     if parsed.get("supported") is not True:
         raise _DraftProblem("模型未返回可解析的知识点 JSON", 0, None)
 
@@ -85,7 +85,7 @@ def model_settings() -> tuple[str, str, str]:
     profile = config_store._profile("vision")
     api_key, model = profile["api_key"], profile["model"]
     if not api_key or not model:
-        raise HTTPException(503, "尚未配置视觉模型，请前往设置页填写视觉模型连接。")
+        raise BusinessError(503, "尚未配置视觉模型，请前往设置页填写视觉模型连接。")
     return config_store._provider_base_url(profile["base_url"]), api_key, model
 
 def _vision_call(vision, stage: str, settings: tuple[str, str, str], usage: dict, *,
@@ -99,7 +99,7 @@ def _vision_call(vision, stage: str, settings: tuple[str, str, str], usage: dict
             out = io.BytesIO()
             image.convert("RGB").save(out, format="JPEG", quality=78 if recognition else 88)
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise HTTPException(409, "本地图片缺失或无法读取") from exc
+        raise BusinessError(409, "本地图片缺失或无法读取") from exc
 
     context = json.loads(dict(vision).get("target_context") or "{}")
     context_label = json.dumps(context, ensure_ascii=False)
@@ -143,11 +143,11 @@ reason 用中文说明判定依据。相关时必须点出一个明确的主知�
             try:
                 result = provider._provider_request(base + "/chat/completions", api_key, action, body, timeout=180)
                 break
-            except HTTPException as exc:
+            except BusinessError as exc:
                 if "事件流没有可用内容" not in str(exc.detail) or attempt:
                     raise
         if result is None:
-            raise HTTPException(502, f"{action}失败：模型返回的事件流没有可用内容")
+            raise BusinessError(502, f"{action}失败：模型返回的事件流没有可用内容")
         reported = result.get("usage")
         for field in ("prompt_tokens", "completion_tokens"):
             value = reported.get(field) if isinstance(reported, dict) else None
@@ -187,7 +187,7 @@ reason 用中文说明判定依据。相关时必须点出一个明确的主知�
                         return {"relevance": "unrelated", "reason": f"与目标学科不符：{reason}", "subject": "", "image_type": ""}
                 return {"relevance": relevance, "reason": reason, "subject": subject, "image_type": image_type}
             return _accept_generation(parsed, vision)
-        except HTTPException:
+        except BusinessError:
             raise
         except _DraftProblem as exc:
             problem = exc
@@ -197,10 +197,10 @@ reason 用中文说明判定依据。相关时必须点出一个明确的主知�
             break
         active_prompt = _expansion_prompt(prompt, problem)
     if recognition:
-        raise HTTPException(502, "模型未返回符合要求的结构化识别结果")
+        raise BusinessError(502, "模型未返回符合要求的结构化识别结果")
     if problem is None:
-        raise HTTPException(502, f"{action}失败：模型返回的事件流没有可用内容")
-    raise HTTPException(502, f"{problem.reason}（实测 {problem.han} 个汉字）")
+        raise BusinessError(502, f"{action}失败：模型返回的事件流没有可用内容")
+    raise BusinessError(502, f"{problem.reason}（实测 {problem.han} 个汉字）")
 
 def _screen_image(blob: bytes, context: dict, settings: tuple[str, str, str], *, stage: str) -> dict:
     usage: dict = {}
@@ -217,17 +217,6 @@ def _screen_image(blob: bytes, context: dict, settings: tuple[str, str, str], *,
                     VALUES('',?,?,?,?,?,?)""", (settings[2], usage.get("prompt_tokens", 0),
                                                usage.get("completion_tokens", 0), status, storage.now(), stage))
 
-def _insert_screened_vision(db, record_id: str, result: dict, context: dict) -> None:
-    db.execute("""INSERT INTO record_vision(record_id,automatic,relevance,reason,subject,image_type,standard_version,target_context)
-        VALUES(?,1,'related',?,?,?,?,?)""", (record_id, result["reason"], result["subject"], result["image_type"],
-                                             constants.VISION_STANDARD, json.dumps(context, ensure_ascii=False)))
-
-def _vision_record(db: sqlite3.Connection, record_id: str):
-    return db.execute(f"""SELECT v.*,r.batch_id,r.stored_file,{constants.VISION_STATE} AS vision_state,
-        ({constants.VISION_AUTO_ELIGIBLE}) AS eligible,({constants.LEGACY_RECHECK_ELIGIBLE}) AS recheck_eligible,COALESCE((SELECT MAX(e.id) FROM events e
-            WHERE e.record_id=r.id AND e.action IN ('edited','reviewed')),0) AS revision
-        FROM record_vision v JOIN records r ON r.id=v.record_id WHERE r.id=?""", (record_id,)).fetchone()
-
 def _vision_result(vision, *, applied: bool = False) -> dict:
     suggestion = json.loads(vision["suggestion_json"]) if vision["suggestion_json"] else None
     return {"vision_state": vision["vision_state"], "vision_note": vision["reason"], "vision_error": vision["error"],
@@ -236,36 +225,45 @@ def _vision_result(vision, *, applied: bool = False) -> dict:
 def _process_vision(record_id: str, settings: tuple[str, str, str], *, mode: Literal["inline", "retry", "single", "recheck"]):
     recheck = mode == "recheck"
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock(f"record:{record_id}", "vision-review")
         if mode == "single":
             record = records.get_record(db, record_id)
             if record["quality"] == "reject":
-                raise HTTPException(409, "图片无法通过本地检查，不能提交 AI")
-            db.execute("INSERT OR IGNORE INTO record_vision(record_id) VALUES(?)", (record_id,))
+                raise BusinessError(409, "图片无法通过本地检查，不能提交 AI")
+            db.execute("INSERT INTO record_vision(record_id) VALUES(?) ON CONFLICT DO NOTHING", (record_id,))
         if recheck:
-            db.execute("""INSERT OR IGNORE INTO record_vision(record_id,automatic) VALUES(?,1)""", (record_id,))
-        vision = _vision_record(db, record_id)
+            db.execute("""INSERT INTO record_vision(record_id,automatic) VALUES(?,1) ON CONFLICT DO NOTHING""", (record_id,))
+        vision = vision_store.get(db, record_id)
         eligibility = "recheck_eligible" if recheck else "eligible"
         if not vision or (mode != "single" and not vision[eligibility]):
             return None
         if vision["active_stage"]:
             if mode == "single":
-                raise HTTPException(409, "该图片正在进行 AI 处理")
+                raise BusinessError(409, "该图片正在进行 AI 处理")
             return None
         if mode == "single" and db.execute("""SELECT 1 FROM batch_vision_jobs
                 WHERE batch_id=? AND status='running' AND (kind='recheck' OR ?)""", (vision["batch_id"], vision["eligible"])).fetchone():
-            raise HTTPException(409, "该批次正在执行 AI 任务")
+            raise BusinessError(409, "该批次正在执行 AI 任务")
         if not recheck and (vision["relevance"] in ("unrelated", "uncertain") or vision["generation"] == "succeeded"):
             return _vision_result(vision)
-        if mode == "inline" and (vision["relevance"] not in {"pending", "related"} or vision["generation"] == "failed"):
-            return None
+        if mode == "inline":
+            if vision["relevance"] not in {"pending", "related"} or vision["generation"] == "failed":
+                return None
+            if db.execute("SELECT 1 FROM batches WHERE id=? AND status='cancelled'", (vision["batch_id"],)).fetchone():
+                return None
+            if db.execute("SELECT 1 FROM batch_vision_jobs WHERE batch_id=? AND status='running'", (vision["batch_id"],)).fetchone():
+                return None
+            if db.execute("SELECT 1 FROM review_vision_queue WHERE record_id=?", (record_id,)).fetchone():
+                return None
         if mode == "single" and db.execute("SELECT 1 FROM review_vision_queue WHERE record_id=?", (record_id,)).fetchone():
-            raise HTTPException(409, "该图片已在图文审核的 AI 批量任务中")
+            raise BusinessError(409, "该图片已在图文审核的 AI 批量任务中")
         stage = "generation" if not recheck and vision["relevance"] == "related" else "recognition"
         if recheck:
             db.execute("""UPDATE record_vision SET relevance='pending',generation='pending',
                 suggestion_json='',reason='',subject='',image_type='' WHERE record_id=?""", (record_id,))
-        db.execute("UPDATE record_vision SET active_stage=?,error='' WHERE record_id=?", (stage, record_id))
+        attempt = jobs.current_attempt.get()
+        db.execute("UPDATE record_vision SET active_stage=?,active_job_id=?,error='' WHERE record_id=?",
+                   (stage, attempt[0] if attempt else None, record_id))
     revision, apply_annotation = vision["revision"], bool(vision[eligibility])
 
     while True:
@@ -274,15 +272,15 @@ def _process_vision(record_id: str, settings: tuple[str, str, str], *, mode: Lit
         result: dict = {}
         try:
             result = _vision_call(vision, stage, settings, usage)
-        except HTTPException as exc:
+        except BusinessError as exc:
             problem = exc
         except Exception:
-            problem = HTTPException(502, "视觉处理意外失败，请稍后补跑")
+            problem = BusinessError(502, "视觉处理意外失败，请稍后补跑")
 
-        # Serialize with human saves but never hold a SQLite write lock during the model request.
+        # Serialize with human saves but never hold a database write lock during the model request.
         with storage.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            current = _vision_record(db, record_id)
+            db.lock(f"record:{record_id}")
+            current = vision_store.get(db, record_id)
             if usage.get("requested"):
                 db.execute("""INSERT INTO model_usage(record_id,model,input_tokens,output_tokens,status,created_at,stage)
                     VALUES(?,?,?,?,?,?,?)""", (record_id, settings[2], usage.get("prompt_tokens", 0),
@@ -290,24 +288,25 @@ def _process_vision(record_id: str, settings: tuple[str, str, str], *, mode: Lit
             if not current:
                 return None
             if current["revision"] != revision or (apply_annotation and not current[eligibility]):
-                db.execute("UPDATE record_vision SET active_stage='' WHERE record_id=?", (record_id,))
-                return {**_vision_result(_vision_record(db, record_id)), "discarded": True}
+                db.execute("UPDATE record_vision SET active_stage='',active_job_id=NULL WHERE record_id=?", (record_id,))
+                return {**_vision_result(vision_store.get(db, record_id)), "discarded": True}
             if problem:
                 detail = config_store._redact_secrets(str(problem.detail))[:1000]
                 column = "relevance" if stage == "recognition" else "generation"
-                db.execute(f"UPDATE record_vision SET {column}='failed',active_stage='',error=? WHERE record_id=?",
+                db.execute(f"UPDATE record_vision SET {column}='failed',active_stage='',active_job_id=NULL,error=? WHERE record_id=?",
                            (detail, record_id))
                 records.log_event(db, record_id, f"vision_{stage}_failed", detail)
-                return _vision_result(_vision_record(db, record_id))
+                return _vision_result(vision_store.get(db, record_id))
             if stage == "recognition":
                 active = "generation" if result["relevance"] == "related" else ""
                 if mode == "inline" and db.execute("SELECT status FROM batches WHERE id=?", (current["batch_id"],)).fetchone()[0] == "cancelled":
                     active = ""
                 db.execute("""UPDATE record_vision SET relevance=:relevance,reason=:reason,subject=:subject,
-                    image_type=:image_type,active_stage=:active,standard_version=MAX(standard_version,:standard) WHERE record_id=:id""",
+                    image_type=:image_type,active_stage=:active,
+                    active_job_id=CASE WHEN :active='' THEN NULL ELSE active_job_id END,standard_version=GREATEST(standard_version,:standard) WHERE record_id=:id""",
                            {**result, "active": active, "id": record_id,
                             "standard": constants.VISION_STANDARD if result["relevance"] != "related" else 0})
-                vision = _vision_record(db, record_id)
+                vision = vision_store.get(db, record_id)
                 if not active:
                     return _vision_result(vision)
                 stage = "generation"
@@ -316,16 +315,29 @@ def _process_vision(record_id: str, settings: tuple[str, str, str], *, mode: Lit
                     db.execute("""UPDATE records SET discipline=:discipline,subfield=:subfield,image_type=:image_type,
                         knowledge_point=:knowledge_point,description=:description,updated_at=:now WHERE id=:id""",
                         {**result, "now": storage.now(), "id": record_id})
-                db.execute("""UPDATE record_vision SET generation='succeeded',active_stage='',suggestion_json=?,standard_version=?
+                db.execute("""UPDATE record_vision SET generation='succeeded',active_stage='',active_job_id=NULL,suggestion_json=?,standard_version=?
                     WHERE record_id=?""", (json.dumps(result, ensure_ascii=False), constants.VISION_STANDARD, record_id))
                 records.log_event(db, record_id, "model_generated", settings[2])
-                return _vision_result(_vision_record(db, record_id), applied=apply_annotation)
+                return _vision_result(vision_store.get(db, record_id), applied=apply_annotation)
 
-@router.post("/api/records/{record_id}/generate")
 def generate_record(record_id: str):
     with storage.connect() as db:
         records.get_record(db, record_id)
-    return _process_vision(record_id, model_settings(), mode="single")
+    job_id = submit_single_vision(record_id)
+    from .jobs.service import wait_for_job
+
+    return wait_for_job(job_id)
+
+
+def submit_single_vision(record_id):
+    model_settings()
+    with storage.connect() as db:
+        db.lock(f"record:{record_id}", "vision-review")
+        record = records.get_record(db, record_id)
+        if record["quality"] == "reject":
+            raise BusinessError(409, "图片无法通过本地检查，不能提交 AI")
+        return workers.submit(db, "vision_single", scope=f"record:{record_id}",
+                              record_id=record_id, batch_id=record["batch_id"], total=1)
 
 def _finish_review_vision(job_id: str, error: str = ""):
     with storage.connect() as db:
@@ -343,64 +355,60 @@ def _run_review_vision(job_id: str, record_ids: list[str], settings: tuple[str, 
     outcomes = {"generated": "generated", "unrelated": "unrelated", "uncertain": "uncertain",
                 "recognition_failed": "failed", "generation_failed": "failed"}
     try:
-        for record_id in record_ids:
+        for index, record_id in enumerate(record_ids, 1):
             if not _review_job_running(job_id):
                 return
             result = _process_vision(record_id, settings, mode="retry")
             outcome = outcomes.get(result["vision_state"], "skipped") if result and not result.get("discarded") else "skipped"
             with storage.connect() as db:
                 db.execute(f"UPDATE review_vision_job SET processed=processed+1,{outcome}={outcome}+1 WHERE id=?", (job_id,))
+            jobs.progress(index)
         _finish_review_vision(job_id)
     except Exception:
         _finish_review_vision(job_id, "批量 AI 处理中断，请重新筛选并提交未完成的记录")
 
-@router.get("/api/records/vision/job")
 def review_vision_status():
     with storage.connect() as db:
         job = db.execute("""SELECT id,status,total,processed,generated,unrelated,uncertain,failed,skipped,error
             FROM review_vision_job WHERE slot=1""").fetchone()
     return {"job": storage.row_dict(job) if job else None}
 
-@router.post("/api/records/vision/jobs", status_code=202)
 def start_review_vision(payload: records.ReviewVisionInput):
     if (payload.record_ids is None) == (payload.filters is None) or (payload.filters is not None and payload.max_count is None):
-        raise HTTPException(422, "请选择图片或确认按筛选结果批量处理")
+        raise BusinessError(422, "请选择图片或确认按筛选结果批量处理")
     where, args = records._record_filters(payload.filters or records.RecordFilters())
     if payload.record_ids is not None:
         args = list(dict.fromkeys(payload.record_ids))
         where.append(f"r.id IN ({','.join('?' for _ in args)})")
     where.append(constants.REVIEW_VISION_ELIGIBLE)
-    settings = model_settings()
+    model_settings()
     job_id = str(uuid4())
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock("vision-review")
         if db.execute("SELECT 1 FROM review_vision_job WHERE status='running'").fetchone():
-            raise HTTPException(409, "图文审核已有 AI 批量任务正在运行")
+            raise BusinessError(409, "图文审核已有 AI 批量任务正在运行")
         rows = db.execute("SELECT r.id,r.batch_id FROM records r JOIN record_vision v ON v.record_id=r.id WHERE "
                           + " AND ".join(where) + " ORDER BY r.id", args).fetchall()
         if not rows:
-            raise HTTPException(409, "没有可批量处理的图片，请刷新筛选结果")
+            raise BusinessError(409, "没有可批量处理的图片，请刷新筛选结果")
         if payload.filters is not None and len(rows) > payload.max_count:
-            raise HTTPException(409, "可处理数量已增加，请刷新后重新确认")
+            raise BusinessError(409, "可处理数量已增加，请刷新后重新确认")
         db.execute("DELETE FROM review_vision_job WHERE slot=1")
         db.execute("INSERT INTO review_vision_job(slot,id,status,total) VALUES(1,?,'running',?)", (job_id, len(rows)))
         db.executemany("INSERT INTO review_vision_queue(record_id,batch_id) VALUES(?,?)", rows)
-    try:
-        workers.start_daemon(_run_review_vision, args=(job_id, [row[0] for row in rows], settings))
-    except RuntimeError as exc:
-        _finish_review_vision(job_id, "无法启动批量 AI 处理，请重试")
-        raise HTTPException(503, "无法启动批量 AI 处理，请重试") from exc
+        workers.submit(db, "vision_review", job_id=job_id, scope="vision-review", total=len(rows),
+                       payload={"record_ids": [row[0] for row in rows]})
     return {"id": job_id, "total": len(rows), "skipped": len(args) - len(rows) if payload.record_ids else 0}
 
-@router.post("/api/records/vision/job/cancel")
 def cancel_review_vision():
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock("vision-review")
         job = db.execute("SELECT id,status FROM review_vision_job WHERE slot=1").fetchone()
         if not job or job["status"] != "running":
-            raise HTTPException(409, "没有正在运行的识别任务")
+            raise BusinessError(409, "没有正在运行的识别任务")
         db.execute("UPDATE review_vision_job SET status='cancelled',error='已停止识别' WHERE id=?", (job["id"],))
         db.execute("DELETE FROM review_vision_queue")
+        jobs.cancel(db, job["id"])
     return {"status": "cancelled"}
 
 def _vision_miss(recognition: dict | None, subject: str) -> bool:
@@ -422,12 +430,13 @@ def _batch_vision_running(batch_id: str) -> bool:
 def _run_batch_vision_retry(batch_id: str, record_ids: list[str], settings: tuple[str, str, str],
                             kind: Literal["retry", "recheck"] = "retry"):
     try:
-        for record_id in record_ids:
+        for index, record_id in enumerate(record_ids, 1):
             if not _batch_vision_running(batch_id):
                 return
             _process_vision(record_id, settings, mode=kind)
             with storage.connect() as db:
                 db.execute("UPDATE batch_vision_jobs SET processed=processed+1 WHERE batch_id=? AND status='running'", (batch_id,))
+            jobs.progress(index)
         with storage.connect() as db:
             db.execute("UPDATE batch_vision_jobs SET status='completed' WHERE batch_id=? AND status='running'", (batch_id,))
     except Exception:
@@ -437,55 +446,50 @@ def _fail_batch_vision_retry(batch_id: str, detail: str):
     with storage.connect() as db:
         db.execute("UPDATE batch_vision_jobs SET status='failed',error=? WHERE batch_id=? AND status='running'", (detail, batch_id))
 
-@router.post("/api/batches/{batch_id}/vision/retry", status_code=202)
 def retry_batch_vision(batch_id: str):
     return _start_batch_vision(batch_id, "retry")
 
-@router.post("/api/batches/{batch_id}/vision/recheck", status_code=202)
 def recheck_batch_vision(batch_id: str):
     return _start_batch_vision(batch_id, "recheck")
 
-@router.post("/api/batches/{batch_id}/vision/cancel")
 def cancel_batch_vision(batch_id: str):
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock(f"batch:{batch_id}", "vision-review")
         job = db.execute("SELECT status FROM batch_vision_jobs WHERE batch_id=?", (batch_id,)).fetchone()
         if not job or job["status"] != "running":
-            raise HTTPException(409, "没有正在运行的识别任务")
+            raise BusinessError(409, "没有正在运行的识别任务")
         db.execute("UPDATE batch_vision_jobs SET status='cancelled',error='已停止识别' WHERE batch_id=?", (batch_id,))
+        jobs.set_batch_cancelled(db, batch_id, ("vision_retry", "vision_recheck"))
     return {"status": "cancelled"}
 
 def _start_batch_vision(batch_id: str, kind: Literal["retry", "recheck"]):
     with storage.connect() as db:
         batch = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
         if not batch:
-            raise HTTPException(404, "未找到该批次")
-    settings = model_settings()
+            raise BusinessError(404, "未找到该批次")
+    model_settings()
     with storage.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock(f"batch:{batch_id}", "vision-review")
         batch = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
         if batch["status"] not in ("completed", "completed_with_errors", "cancelled") or db.execute("""
             SELECT 1 FROM batch_sources WHERE batch_id=? AND status IN ('running','queued')""", (batch_id,)).fetchone():
-            raise HTTPException(409, "请等待批次采集结束后再补跑 AI")
+            raise BusinessError(409, "请等待批次采集结束后再补跑 AI")
         if db.execute("SELECT 1 FROM batch_vision_jobs WHERE batch_id=? AND status='running'", (batch_id,)).fetchone():
-            raise HTTPException(409, "该批次正在补跑 AI")
+            raise BusinessError(409, "该批次正在补跑 AI")
         if db.execute("SELECT 1 FROM review_vision_queue WHERE batch_id=? LIMIT 1", (batch_id,)).fetchone():
-            raise HTTPException(409, "该批次的图片正在图文审核中批量处理")
+            raise BusinessError(409, "该批次的图片正在图文审核中批量处理")
         if db.execute("""SELECT 1 FROM record_vision v JOIN records r ON r.id=v.record_id
             WHERE r.batch_id=? AND v.active_stage!='' AND (v.automatic=1 OR ?)""", (batch_id, kind == 'recheck')).fetchone():
-            raise HTTPException(409, "请等待当前图片的 AI 处理结束")
+            raise BusinessError(409, "请等待当前图片的 AI 处理结束")
         criteria = constants.LEGACY_RECHECK_ELIGIBLE if kind == "recheck" else f"""{constants.VISION_AUTO_ELIGIBLE}
             AND v.relevance IN ('pending','failed','related') AND v.generation!='succeeded'"""
         ids = [row[0] for row in db.execute(f"""SELECT r.id FROM records r LEFT JOIN record_vision v ON v.record_id=r.id
             WHERE r.batch_id=? AND ({criteria}) ORDER BY r.id""", (batch_id,))]
         if not ids:
-            raise HTTPException(409, "没有符合当前操作条件的图片")
+            raise BusinessError(409, "没有符合当前操作条件的图片")
         db.execute("""INSERT INTO batch_vision_jobs(batch_id,status,total,kind) VALUES(?,'running',?,?)
             ON CONFLICT(batch_id) DO UPDATE SET status='running',total=excluded.total,kind=excluded.kind,processed=0,error=''""",
                    (batch_id, len(ids), kind))
-    try:
-        workers.start_daemon(_run_batch_vision_retry, args=(batch_id, ids, settings, kind))
-    except RuntimeError as exc:
-        _fail_batch_vision_retry(batch_id, "无法启动 AI 补跑，请重试")
-        raise HTTPException(503, "无法启动 AI 补跑，请重试") from exc
+        workers.submit(db, f"vision_{kind}", scope=f"vision-batch:{batch_id}", batch_id=batch_id,
+                       total=len(ids), payload={"record_ids": ids})
     return {"status": "running", "total": len(ids)}

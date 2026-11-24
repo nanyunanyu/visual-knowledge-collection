@@ -1,0 +1,100 @@
+name: visual-knowledge
+x-backend: &backend
+  image: visual-knowledge-backend:local
+  build:
+    context: .
+    dockerfile: deploy/backend.Dockerfile
+    args:
+      WORKBENCH_UID: ${WORKBENCH_UID:-501}
+  env_file:
+    - path: backend/.env
+      required: false
+  environment:
+    DATABASE_URL: postgresql://workbench:${WORKBENCH_DB_PASSWORD:-workbench-local-dev}@postgres/visual_knowledge
+    CELERY_BROKER_URL: redis://redis:6379/0
+    DATA_DIR: /workbench/data
+  volumes:
+    - ./data/images:/workbench/data/images
+    - ./data/.secrets:/workbench/data/.secrets
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    migrations:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16-bookworm
+    pull_policy: never
+    environment:
+      POSTGRES_DB: visual_knowledge
+      POSTGRES_USER: workbench
+      POSTGRES_PASSWORD: ${WORKBENCH_DB_PASSWORD:-workbench-local-dev}
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7.4-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  migrations:
+    <<: *backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: [alembic, -c, backend/alembic.ini, upgrade, head]
+  api:
+    <<: *backend
+    command: [uvicorn, app:app, --host, 0.0.0.0, --port, "8001", --workers, "4"]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+  collector:
+    <<: *backend
+    command: [celery, -A, app.jobs.celery_app, worker, -Q, collection, -c, "4", -l, INFO, -n, "collection@%h"]
+    init: true
+    security_opt:
+      - seccomp=./deploy/browser-seccomp.json
+    cap_drop: [ALL]
+    shm_size: 512m
+  vision:
+    <<: *backend
+    command: [celery, -A, app.jobs.celery_app, worker, -Q, vision, -c, "2", -l, INFO, -n, "vision@%h"]
+    init: true
+  maintenance:
+    <<: *backend
+    command: [celery, -A, app.jobs.celery_app, worker, -Q, maintenance, -c, "1", -l, INFO, -n, "maintenance@%h"]
+    init: true
+  beat:
+    <<: *backend
+    command: [celery, -A, app.jobs.celery_app, beat, --schedule, /tmp/workbench-beat, -l, INFO]
+  frontend:
+    image: visual-knowledge-frontend:local
+    build:
+      context: .
+      dockerfile: deploy/frontend.Dockerfile
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18080:80"
+volumes:
+  postgres_data:
+  redis_data:
+

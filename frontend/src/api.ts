@@ -29,7 +29,7 @@ export type ReviewVisionJob = {
 export type Annotation = Record<"discipline" | "subfield" | "image_type" | "knowledge_point" | "description", string>;
 export type VisionResult = { vision_state: VisionState; vision_note: string; vision_error: string; suggestion: Annotation | null; applied: boolean; discarded?: boolean };
 export async function api<T = Data>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch("/api" + path, options);
+  const response = await fetch("/api/v1" + path, options);
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     throw new Error(typeof body.detail === "string" ? body.detail : `请求失败 (${response.status})`);
@@ -39,3 +39,22 @@ export async function api<T = Data>(path: string, options?: RequestInit): Promis
 export function date(value?: string) { return value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—"; }
 export const statusText: Record<string, string> = { pending: "待复核", approved: "已通过", rejected: "已拒绝", pass: "检查通过", review: "需确认", reject: "不合格", imported: "已导入", queued: "排队中", running: "运行中", completed: "已完成", completed_with_errors: "部分失败", failed: "失败", cancelled: "已取消", succeeded: "成功", partial: "可续采", no_images: "无新增", warning: "提示" };
 export const statusType: Record<string, string> = { pending: "warning", approved: "success", rejected: "danger", pass: "success", review: "warning", reject: "danger", imported: "info", queued: "info", running: "primary", completed: "success", completed_with_errors: "warning", failed: "danger", cancelled: "info", succeeded: "success", partial: "warning", no_images: "info", warning: "warning" };
+
+export type Job<T = unknown> = {
+  id: string; status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  result: T | null; error: string;
+};
+export class JobFailed extends Error {}
+
+export async function waitForJob<T>(id: string, signal: AbortSignal): Promise<T> {
+  while (!signal.aborted) {
+    const job = await api<Job<T>>(`/jobs/${encodeURIComponent(id)}`, { signal });
+    if (job.status === "completed") {
+      if (job.result === null) throw new JobFailed("任务已结束，请刷新记录状态");
+      return job.result;
+    }
+    if (job.status === "failed" || job.status === "cancelled") throw new JobFailed(job.error || "任务已取消");
+    await new Promise(resolve => window.setTimeout(resolve, 1200));
+  }
+  throw new DOMException("已停止轮询", "AbortError");
+}

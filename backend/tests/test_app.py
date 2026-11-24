@@ -25,7 +25,7 @@ os.environ.pop("VISION_API_KEY", None)
 os.environ.pop("VISION_MODEL", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from fastapi import HTTPException
+from app.errors import BusinessError as HTTPException
 from fastapi.testclient import TestClient
 import app as backend
 from app import app
@@ -354,7 +354,7 @@ def test_source_batch_persists_selected_sources_and_retry_requires_failure():
     client.post("/api/config/agent", json={"base_url":"https://models.example/v1","api_key":"batch-key",
                  "main_agent_model":"planner","sub_agent_model":"worker"})
     with backend.db.connect() as db:
-        db.execute("INSERT OR IGNORE INTO sources(id,category,name,url,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+        db.execute("INSERT INTO sources(id,category,name,url,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                    ("source-test","test","Test source","https://example.org",backend.db.now(),backend.db.now()))
     class NoStart:
         def __init__(self,*args,**kwargs): pass
@@ -456,7 +456,7 @@ def test_deleted_sources_leave_catalog_and_preserve_batch_history():
     assert client.get("/api/sources", params={"q":"Removed placeholder"}).json()["items"] == []
     with backend.db.connect() as db:
         assert catalog["total"] == db.execute("SELECT COUNT(*) FROM sources WHERE deleted_at=''").fetchone()[0]
-        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert db.execute("SELECT COUNT(*) FROM batches WHERE id=?", (batch_id,)).fetchone()[0] == 1
     history = client.get(f"/api/batches/{batch_id}/sources").json()
     assert history["sources"][0]["name"] == "Removed placeholder"
     assert history["sources"][0]["status"] == "failed"
@@ -575,10 +575,10 @@ def _png_bytes() -> bytes:
 
 def _prepare_collect_source(source_id: str, url: str = "https://open.example", acquisition: str = "申请") -> str:
     with backend.db.connect() as db:
-        db.execute("INSERT OR REPLACE INTO sources(id,category,name,url,acquisition,extra_hosts,access_policy,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT INTO sources(id,category,name,url,acquisition,extra_hosts,access_policy,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET category=excluded.category,name=excluded.name,url=excluded.url,acquisition=excluded.acquisition,extra_hosts=excluded.extra_hosts,access_policy=excluded.access_policy,created_at=excluded.created_at,updated_at=excluded.updated_at",
                    (source_id, "test", source_id, url, acquisition, "", "auto", backend.db.now(), backend.db.now()))
         batch_id = f"batch-{source_id}"
-        db.execute("INSERT OR REPLACE INTO batches(id,name,created_at,source_name,status) VALUES(?,?,?,?,?)",
+        db.execute("INSERT INTO batches(id,name,created_at,source_name,status) VALUES(?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET name=excluded.name,created_at=excluded.created_at,source_name=excluded.source_name,status=excluded.status",
                    (batch_id, "collect", backend.db.now(), source_id, "queued"))
         db.execute("DELETE FROM batch_sources WHERE batch_id=?", (batch_id,))
         db.execute("INSERT INTO batch_sources(id,batch_id,source_id,updated_at) VALUES(?,?,?,?)",
@@ -602,11 +602,7 @@ def _collector_config(**overrides):
     return response.json()
 
 
-@pytest.fixture
-def isolated_collector_db(monkeypatch, tmp_path):
-    monkeypatch.setattr(backend.db, "DB_PATH", tmp_path / "app.db")
-    monkeypatch.setattr(backend.db, "IMAGE_DIR", tmp_path)
-    backend.db.init_db()
+from conftest import isolated_collector_db
 
 
 VISION_RELATED = {"relevance": "related", "reason": "图中央的横纵坐标轴及其交点可用于解释坐标原点。", "subject": "数学", "image_type": "统计图"}
@@ -640,7 +636,7 @@ def vision_provider(monkeypatch):
 def _collected_vision_record(record_id="vision-image", *, batch_id="vision-batch", queued=True):
     (backend.db.IMAGE_DIR / f"{record_id}.png").write_bytes(_png_with_dimensions(2000, 1700))
     with backend.db.connect() as db:
-        db.execute("INSERT OR IGNORE INTO batches(id,name,created_at,status) VALUES(?,?,?,'completed')",
+        db.execute("INSERT INTO batches(id,name,created_at,status) VALUES(?,?,?,'completed') ON CONFLICT DO NOTHING",
                    (batch_id, batch_id, backend.db.now()))
         db.execute("""INSERT INTO records(id,batch_id,file,stored_file,discipline,subfield,image_type,
             knowledge_point,description,quality,created_at,updated_at)
@@ -828,7 +824,12 @@ def test_collector_keeps_screened_image_when_generation_fails(isolated_collector
     })
     monkeypatch.setattr(backend.fetch, "_bounded_fetch", _fake_fetch(_png_bytes()))
     with patch.object(backend.provider, "urlopen", side_effect=[_vision_response(VISION_RELATED), URLError(TimeoutError())]) as model:
+        from app.jobs import repository, service
         backend.batches._source_task(batch_id, source_id)
+        queued = repository.list_jobs(limit=10, offset=0, batch_id=batch_id, kind="vision_auto")["items"]
+        assert len(queued) == 1 and queued[0]["status"] == "queued"
+        assert model.call_count == 1
+        service.execute(queued[0]["id"], heartbeat=False)
     summary = client.get(f"/api/batches/{batch_id}/sources").json()
     assert model.call_count == 2
     assert summary["status"] == "completed" and summary["sources"][0]["status"] == "succeeded"
@@ -970,7 +971,10 @@ def test_batch_accepts_and_paginates_over_one_thousand_sources(isolated_collecto
         accepted = client.post("/api/batches/from-sources", json={"source_ids": [*ids, ids[0]]})
     assert refused.status_code == 422
     assert accepted.status_code == 200 and accepted.json()["sources"] == len(ids)
-    assert dispatched == [(accepted.json()["id"],)]
+    from app.jobs.repository import get
+    assert len(dispatched) == 1
+    assert get(dispatched[0][0])["batch_id"] == accepted.json()["id"]
+    assert get(dispatched[0][0])["kind"] == "manual_dispatch"
     page = client.get("/api/sources", params={"offset": 1000, "limit": 50, "manual_available": True}).json()
     assert page["total"] == 1001 and [item["id"] for item in page["items"]] == ids[-1:]
     batch_page = client.get(f"/api/batches/{accepted.json()['id']}/sources", params={"source_offset": 1000}).json()
@@ -1266,7 +1270,7 @@ def test_export_gate_still_requires_verified_license(collector_vision):
 def test_source_patch_and_credentials_endpoint():
     source_id = "patch-source"
     with backend.db.connect() as db:
-        db.execute("INSERT OR REPLACE INTO sources(id,category,name,url,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+        db.execute("INSERT INTO sources(id,category,name,url,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET category=excluded.category,name=excluded.name,url=excluded.url,created_at=excluded.created_at,updated_at=excluded.updated_at",
                    (source_id, "test", source_id, "https://patch.example", backend.db.now(), backend.db.now()))
         db.commit()
     patched = client.patch(f"/api/sources/{source_id}", json={"extra_hosts": "cdn.patch.example,img.patch.example", "access_policy": "credentials"})
@@ -1392,7 +1396,10 @@ def test_resume_manual_batch_requeues_only_cancelled_sources(isolated_collector_
     with patch.object(backend.workers.threading, "Thread", NoStart):
         response = client.post(f"/api/batches/{batch_id}/resume")
     assert response.status_code == 200, response.text
-    assert started == [(batch_id,)]
+    from app.jobs.repository import get
+    assert len(started) == 1
+    assert get(started[0][0])["batch_id"] == batch_id
+    assert get(started[0][0])["kind"] == "manual_dispatch"
     with backend.db.connect() as db:
         statuses = dict(db.execute("SELECT source_id,status FROM batch_sources WHERE batch_id=?", (batch_id,)))
     assert statuses == {"keep-failed": "failed", "redo": "queued", "done": "succeeded"}
@@ -1450,7 +1457,7 @@ def test_resume_retry_failed_reopens_failed_gallery(isolated_collector_db):
     now = backend.db.now()
     batch_id = "discovery-retry-failed"
     with backend.db.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        db.lock("test")
         db.execute("INSERT INTO batches(id,name,created_at,source_name,status) VALUES(?,?,?,?,?)",
                    (batch_id, "探索", now, "基础医学", "cancelled"))
         db.execute("INSERT INTO gallery_jobs(batch_id,kind,state,search_rounds,search_page) VALUES(?,?,?,?,?)",

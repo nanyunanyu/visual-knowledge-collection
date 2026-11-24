@@ -7,6 +7,7 @@ import tempfile
 from typing import Any
 from pathlib import Path, PurePosixPath
 from . import settings as config_store
+from .jobs.repository import before_external_call
 
 def _codex_object_schema(**properties: dict[str, Any]) -> dict[str, Any]:
     return {
@@ -54,6 +55,7 @@ EXPLORE_SCHEMA = _codex_object_schema(
 EXPLORE_FETCHES = 6
 
 def _run_codex(prompt: str, model: str, *, schema: dict[str, Any]) -> dict[str, Any]:
+    before_external_call()
     profile = config_store._profile("agent")
     if not profile["api_key"]:
         raise ValueError("Agent 模型未配置 API Key")
