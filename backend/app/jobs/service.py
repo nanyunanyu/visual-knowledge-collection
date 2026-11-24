@@ -16,9 +16,11 @@ logger = logging.getLogger(__name__)
 
 
 def _dispatch(job):
-    from .. import batches, discovery, vision
+    from .. import batches, discovery, source_imports, vision
 
     job_id, kind, batch_id = job["id"], job["kind"], job["batch_id"]
+    if kind == "source_import":
+        return source_imports.run_import(job["payload"]["import_id"], job_id)
     if kind.startswith("gallery_"):
         discovery.work_once(Event(), batch_id=batch_id)
     elif kind == "manual_dispatch":
@@ -39,6 +41,8 @@ def _dispatch(job):
 
 
 def _outcome(job):
+    if job["kind"] == "source_import":
+        return "completed", ""
     with db.connect() as connection:
         kind = job["kind"]
         if kind == "vision_review":
@@ -105,6 +109,8 @@ def execute(job_id, *, heartbeat=True):
 def _repair(connection, job, message, record_ids):
     kind = job["kind"]
     job_id, batch_id = job["id"], job["batch_id"]
+    if kind == "source_import":
+        return
     if kind.startswith("vision_"):
         if record_ids:
             connection.execute("""UPDATE record_vision SET

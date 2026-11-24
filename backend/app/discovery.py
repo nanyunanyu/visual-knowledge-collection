@@ -1388,6 +1388,7 @@ class PauseInput(BaseModel):
 
 def pause_source(source_id: str, payload: PauseInput):
     with storage.connect() as db:
+        db.lock("gallery-schedule", f"source:{source_id}")
         if not db.execute("UPDATE gallery_sources SET paused=? WHERE source_id=? AND state IN ('ready','validated')",
                           (int(payload.paused), source_id)).rowcount:
             raise BusinessError(409, "请先验证该图库的适配器")

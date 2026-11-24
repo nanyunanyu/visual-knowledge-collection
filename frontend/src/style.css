@@ -7,10 +7,10 @@
 html.dark{color-scheme:dark;color:#d7e6f5;background:#101b29;--el-color-primary:#77b7f5;--el-color-primary-light-3:#598dbf;--el-color-primary-light-5:#426b92;--el-color-primary-light-7:#2c4967;--el-color-primary-light-9:#1a3046;--el-color-success:#61bc9b;--el-color-danger:#ed8990;--el-border-color:#34485e;--el-border-color-light:#2b3e52;--el-text-color-primary:#d7e6f5;--el-text-color-regular:#a9bfd3;--el-bg-color-page:#101b29;--el-bg-color:#182738;--el-bg-color-overlay:#1d2d40;--el-fill-color-blank:#182738}html.dark .sidebar,html.dark .panel,html.dark .stat{background:#182738;border-color:#2b3e52}html.dark .topbar{background:#152333;border-color:#2b3e52}html.dark .breadcrumb strong,html.dark .stat-value,html.dark .hero h1{color:#d7e6f5}html.dark nav a:hover{background:#21364c}html.dark nav a.selected{background:linear-gradient(90deg,#254768,#1d334b);color:#9bcfff}html.dark pre{background:#122131;border-color:#30465c}html.dark .hero{background:linear-gradient(108deg,#1b3853,#223e58,#1a3046);border-color:#355675}html.dark .hero:after{border-color:#6db3ec22}html.dark .hero p,html.dark .hero-tags{color:#a9c9e4}html.dark .stat-label .el-icon,html.dark .pipeline-step .step-num{background:#243d56;border-color:#355675;color:#9bcfff}html.dark .stat p,html.dark .quality-note li{border-color:#30465c}html.dark .quality-note{background:linear-gradient(165deg,#182738,#1b3045)}html.dark .text-link{color:#8fc7ff}html.dark .el-table{--el-table-header-bg-color:#1c3044;--el-table-header-text-color:#a9bfd3;--el-table-row-hover-bg-color:#233a50;--el-table-border-color:#30465c}html.dark .review-image{background:#122131;border-color:#30465c}html.dark .quality-card{border-color:#30465c}
 
 /* 来源目录：目录本体成为滚动容器，页面本身不滚动 */
-.page-sources{display:flex;flex-direction:column;height:calc(100vh - 77px);overflow:hidden;padding-top:22px;padding-bottom:18px}
+.page-sources{display:flex;flex-direction:column;height:calc(100dvh - 77px);overflow:auto;padding-top:22px;padding-bottom:18px}
 .catalog-panel{display:flex;flex-direction:column;flex:1;min-height:0;margin-bottom:0;padding-bottom:14px}
 .catalog-table{flex:1;min-height:0}
-@media(max-width:800px){.page-sources{height:calc(100vh - 60px);padding-top:14px;padding-bottom:12px}}
+@media(max-width:800px){.page-sources{height:calc(100dvh - 60px);padding-top:14px;padding-bottom:12px}}
 
 .workspace-dialog{display:flex;flex-direction:column;max-height:calc(100dvh - 32px)}
 .workspace-dialog .el-dialog__header,.workspace-dialog .el-dialog__footer{flex-shrink:0}

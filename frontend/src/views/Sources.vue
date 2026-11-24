@@ -1,11 +1,33 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
+import { Search, Upload } from "@element-plus/icons-vue";
 import { api, date, type Data } from "../api";
-const q = ref(""), category = ref(""), gallery = ref(""), collected = ref(""), data = ref<Data>({ items: [], total: 0, categories: [] }), input = ref<HTMLInputElement>(), loading = ref(false), importing = ref(false), resuming = ref(false);
+import SourceImports from "../components/SourceImports.vue";
+import SourceBulk from "../components/SourceBulk.vue";
+const q = ref(""), category = ref(""), gallery = ref(""), collected = ref(""), data = ref<Data>({ items: [], total: 0, categories: [] }), loading = ref(false), resuming = ref(false);
+const tab = ref("catalog"), imports = ref<InstanceType<typeof SourceImports>>(), activeImports = ref(0);
 const page = ref(1), pageSize = 50;
 let loadRequest = 0;
+const listError = ref("");
+const filters = computed(() => ({ q: q.value.trim(), category: category.value || "", gallery: gallery.value || "", collected: collected.value || "" }));
+const query = computed(() => new URLSearchParams({ ...filters.value, limit: String(pageSize), offset: String((page.value - 1) * pageSize) }).toString());
+const allMatching = ref(false), selected = ref(new Set<string>()), excluded = ref(new Set<string>());
+const selectedCount = computed(() => allMatching.value ? Math.max(0, data.value.total - excluded.value.size) : selected.value.size);
+const selection = computed(() => allMatching.value ? { filters: { ...filters.value }, excluded: [...excluded.value] } : { ids: [...selected.value] });
+const isSelected = (id: string) => allMatching.value ? !excluded.value.has(id) : selected.value.has(id);
+const pageCount = computed(() => (data.value.items as Data[]).filter(row => isSelected(row.id)).length);
+const allPage = computed(() => pageCount.value > 0 && pageCount.value === data.value.items.length);
+function setSelected(ids: string[], checked: boolean) {
+  const set = allMatching.value ? excluded.value : selected.value;
+  for (const id of ids) {
+    if (checked !== allMatching.value) set.add(id);
+    else set.delete(id);
+  }
+}
+function clearSelection() { allMatching.value = false; selected.value.clear(); excluded.value.clear(); }
+function selectAll() { clearSelection(); allMatching.value = true; }
 const editOpen = ref(false), editing = ref<Data | null>(null), editForm = ref({ extra_hosts: "", access_policy: "auto" }), savingEdit = ref(false);
 const router = useRouter();
 const galleryOpen = ref(false), galleryRow = ref<Data | null>(null), galleryBusy = ref(false);
@@ -71,29 +93,20 @@ async function toggleGallery() {
   } catch (e) { ElMessage.error((e as Error).message); }
   finally { galleryBusy.value = false; }
 }
-const panelRef = ref<HTMLElement | null>(null), toolbarRef = ref<HTMLElement | null>(null), tableHeight = ref(420);
-function measureTable() {
-  const panel = panelRef.value, toolbar = toolbarRef.value;
-  if (!panel || !toolbar) return;
-  const panelRect = panel.getBoundingClientRect(), toolbarRect = toolbar.getBoundingClientRect();
-  const toolbarGap = 20, panelPadding = 14, slack = data.value.total > pageSize ? 50 : 6;
-  tableHeight.value = Math.max(240, Math.floor(panelRect.bottom - toolbarRect.bottom - toolbarGap - panelPadding - slack));
-}
 async function load() {
   const request = ++loadRequest;
-  const params = new URLSearchParams({ q: q.value, category: category.value, gallery: gallery.value, collected: collected.value,
-    limit: String(pageSize), offset: String((page.value - 1) * pageSize) });
   loading.value = true;
   try {
-    const result = await api(`/sources?${params}`);
-    if (request === loadRequest) data.value = result;
+    const result = await api(`/sources?${query.value}`);
+    if (request !== loadRequest) return;
+    const lastPage = Math.max(1, Math.ceil(result.total / pageSize));
+    if (page.value > lastPage) { page.value = lastPage; return; }
+    data.value = result;
+    listError.value = "";
   } catch (e) {
-    if (request === loadRequest) ElMessage.error((e as Error).message);
-  } finally {
-    if (request === loadRequest) { loading.value = false; await nextTick(); measureTable(); }
-  }
+    if (request === loadRequest) listError.value = (e as Error).message;
+  } finally { if (request === loadRequest) loading.value = false; }
 }
-function choose() { input.value?.click(); }
 function entryLinks(value: unknown): string[] {
   const raw = String(value || "").trim();
   if (!raw) return [];
@@ -114,12 +127,40 @@ async function saveEdit() {
     ElMessage.success("采集策略已保存"); editOpen.value = false; await load();
   } catch (e) { ElMessage.error((e as Error).message); } finally { savingEdit.value = false; }
 }
-async function importWorkbook(event: Event) { const target = event.target as HTMLInputElement, file = target.files?.[0]; if (!file) return; const body = new FormData(); body.append("file", file); importing.value = true; try { const result = await api<Data>("/sources/import", { method: "POST", body }); ElMessage.success(`已导入/更新 ${result.imported} 条来源`); await load(); } catch (e) { ElMessage.error((e as Error).message); } finally { importing.value = false; target.value = ""; } }
-watch([q, category, gallery, collected], () => { page.value = 1; void load(); });
-onMounted(() => { load(); window.addEventListener("resize", measureTable); });
-onBeforeUnmount(() => window.removeEventListener("resize", measureTable));
+watch(filters, () => { page.value = 1; clearSelection(); }, { flush: "sync" });
+watch(query, () => void load());
+watch(tab, value => { if (value === "catalog") void load(); });
+onMounted(() => void load());
+onBeforeUnmount(() => { ++loadRequest; });
 </script>
-<template><div class="page-heading"><div><h1>来源台账</h1><p>查看 Agent 发现的图库、验证证据和下一次续采，也可导入手选来源。</p></div><div><input ref="input" type="file" accept=".xlsx" hidden @change="importWorkbook"/><el-button type="primary" :loading="importing" @click="choose">＋ 导入来源 XLSX</el-button></div></div><section ref="panelRef" class="panel catalog-panel"><div ref="toolbarRef" class="toolbar catalog-toolbar"><el-input v-model="q" clearable placeholder="搜索来源、学科、类型或许可" style="max-width:280px"/><el-select v-model="category" clearable placeholder="全部来源类别" style="width:180px"><el-option v-for="item in data.categories" :key="item" :label="item" :value="item"/></el-select><el-select v-model="gallery" clearable placeholder="全部图库状态" style="width:150px"><el-option label="可续采" value="ready"/><el-option label="已验证" value="validated"/><el-option label="验证中" value="testing"/><el-option label="需检查" value="failed"/><el-option label="待验证" value="legacy"/><el-option label="已合并" value="alias"/><el-option label="目录候选" value="none"/></el-select><el-select v-model="collected" clearable placeholder="全部采集情况" style="width:140px"><el-option label="已采集" value="yes"/><el-option label="未采集" value="no"/></el-select><el-button type="primary" plain :loading="resuming" @click="resumeReady">续采可续采来源</el-button><span class="muted">{{ data.total || 0 }} 个来源</span></div><el-table v-loading="loading" :data="data.items || []" :height="tableHeight" class="catalog-table"><el-table-column prop="category" label="类别" min-width="130"/><el-table-column prop="name" label="来源名称" min-width="230"/><el-table-column label="图库与续采" min-width="220">
+<template>
+<div class="page-heading source-heading"><h1>来源台账</h1><el-button type="primary" :icon="Upload" @click="imports?.choose()">导入来源</el-button></div>
+<el-tabs v-model="tab" class="source-tabs" aria-label="来源视图">
+  <el-tab-pane label="来源台账" name="catalog" />
+  <el-tab-pane name="imports"><template #label>导入任务<span v-if="activeImports" class="active-imports">{{ activeImports }}</span></template></el-tab-pane>
+</el-tabs>
+<SourceImports ref="imports" :visible="tab === 'imports'" @uploaded="tab = 'imports'" @changed="load" @active="activeImports = $event" />
+<section v-show="tab === 'catalog'" class="panel catalog-panel" aria-label="来源列表">
+  <div class="toolbar catalog-toolbar">
+    <el-input v-model="q" :prefix-icon="Search" clearable maxlength="500" placeholder="搜索来源、学科、类型或许可" aria-label="搜索来源" class="catalog-search" />
+    <el-select v-model="category" clearable placeholder="全部类别" aria-label="来源类别" class="catalog-filter"><el-option v-for="item in data.categories" :key="item" :label="item" :value="item"/></el-select>
+    <el-select v-model="gallery" clearable placeholder="图库状态" aria-label="图库状态" class="catalog-filter"><el-option v-for="(label, state) in galleryLabels" :key="state" :label="label" :value="state"/><el-option label="目录候选" value="none"/></el-select>
+    <el-select v-model="collected" clearable placeholder="采集情况" aria-label="采集情况" class="catalog-filter"><el-option label="已采集" value="yes"/><el-option label="未采集" value="no"/></el-select>
+  </div>
+  <div class="catalog-bulk">
+    <span class="catalog-count" aria-live="polite">{{ data.total || 0 }} 个来源<span v-if="allMatching || selectedCount"> · 已选 {{ selectedCount }} 个</span><span v-if="allMatching && excluded.size"> · 排除 {{ excluded.size }} 个</span></span>
+    <el-button v-if="!allMatching && data.total" link type="primary" :disabled="loading || !!listError" @click="selectAll">全选筛选结果</el-button>
+    <el-button v-if="allMatching || selectedCount" link @click="clearSelection">清除选择</el-button>
+    <div class="catalog-actions"><el-button plain :loading="resuming" @click="resumeReady">续采所有可续采图库</el-button><SourceBulk :disabled="!selectedCount || loading || !!listError" :selection="selection" @changed="load" /></div>
+  </div>
+  <el-alert v-if="listError" :title="listError" type="error" :closable="false" />
+  <div class="catalog-table-wrap">
+  <el-table v-loading="loading" :data="data.items || []" row-key="id" height="100%" class="catalog-table">
+    <el-table-column width="48" align="center" fixed>
+      <template #header><el-checkbox aria-label="全选本页" :model-value="allPage" :indeterminate="pageCount > 0 && !allPage" :disabled="loading || !data.items.length || !!listError" @change="setSelected(data.items.map((row: Data) => row.id), Boolean($event))" /></template>
+      <template #default="{ row }"><el-checkbox :aria-label="`选择 ${row.name}`" :model-value="isSelected(row.id)" :disabled="loading || !!listError" @change="setSelected([row.id], Boolean($event))" /></template>
+    </el-table-column>
+    <el-table-column prop="name" label="来源名称" min-width="188" show-overflow-tooltip/><el-table-column prop="category" label="类别" min-width="112" show-overflow-tooltip/><el-table-column label="图库与续采" min-width="210">
   <template #default="{ row }">
     <div class="gallery-entry" @click="openGallery(row)">
       <div class="gallery-cell">
@@ -134,8 +175,9 @@ onBeforeUnmount(() => window.removeEventListener("resize", measureTable));
 </el-table-column><el-table-column prop="disciplines" label="学科覆盖" min-width="220" show-overflow-tooltip/><el-table-column prop="image_types" label="图像类型" min-width="170" show-overflow-tooltip/><el-table-column prop="license" label="许可提示" min-width="180" show-overflow-tooltip/>
 <el-table-column label="采集策略" min-width="170"><template #default="{ row }"><el-tag :type="policyType(row.access_policy)" size="small">{{ policyText(row.access_policy) }}</el-tag><div v-if="row.extra_hosts" class="muted" :title="row.extra_hosts">媒体域 {{ row.extra_hosts }}</div><el-button link type="primary" size="small" @click="openEdit(row)">调整</el-button></template></el-table-column>
 <el-table-column label="采集历史" min-width="190"><template #default="{ row }"><el-tag :type="row.has_been_collected ? 'success' : 'info'" size="small">{{ row.has_been_collected ? '已采集' : '未采集' }}</el-tag><span class="history-count">{{ row.collected_count }} 张</span><span v-if="row.duplicate_count" class="muted">· 重复跳过 {{ row.duplicate_count }}</span><div v-if="row.last_collected_at" class="muted">最近 {{ new Date(row.last_collected_at).toLocaleDateString() }}</div></template></el-table-column><el-table-column prop="priority" label="优先级" width="110"/><el-table-column label="入口" min-width="140"><template #default="{ row }"><template v-if="entryLinks(row.url).length"><a v-for="(url, index) in entryLinks(row.url)" :key="url" :href="url" target="_blank" rel="noopener noreferrer" class="text-link">{{ entryLinks(row.url).length > 1 ? `入口 ${index + 1} ↗` : '打开 ↗' }}</a></template><span v-else class="muted" :title="row.url || '未提供网址'">{{ row.url || '未提供网址' }}</span></template></el-table-column><el-table-column prop="acquisition" label="获取方式" min-width="220" show-overflow-tooltip/><template #empty><el-empty :image-size="70" description="自主探索发现的图库和导入的候选来源会显示在这里"/></template></el-table>
+  </div>
   <el-pagination v-if="data.total > pageSize" class="catalog-pagination" v-model:current-page="page"
-    :page-size="pageSize" :total="data.total" layout="total, prev, pager, next, jumper" @change="load" />
+    :page-size="pageSize" :total="data.total" :pager-count="5" layout="prev, pager, next" />
 </section>
 <el-dialog v-model="editOpen" title="采集策略" width="min(480px, calc(100vw - 32px))" align-center class="workspace-dialog"><p class="muted">{{ editing?.name }}</p><el-form label-position="top"><el-form-item label="采集方式"><el-select v-model="editForm.access_policy" style="width:100%"><el-option label="自动尝试（默认）" value="auto"/><el-option label="带凭据采集（已配置会话时使用）" value="credentials"/><el-option label="仅人工接入" value="manual"/></el-select><div class="field-help">仅人工会把该来源标记为不自动采集；其余两项都会进入采集尝试。</div></el-form-item><el-form-item label="额外媒体域"><el-input v-model="editForm.extra_hosts" placeholder="cdn.example.com,img.example.com"/><div class="field-help">用于图片托管在独立 CDN 域名的来源，逗号分隔，仅允许公网地址。</div></el-form-item></el-form><template #footer><el-button @click="editOpen=false">取消</el-button><el-button type="primary" :loading="savingEdit" @click="saveEdit">保存</el-button></template></el-dialog>
 <el-dialog v-model="galleryOpen" title="图库详情" width="min(680px, calc(100vw - 32px))" class="workspace-dialog">
@@ -180,8 +222,25 @@ onBeforeUnmount(() => window.removeEventListener("resize", measureTable));
 </template>
 
 <style scoped>
+.source-heading { flex-direction:row; align-items:center; margin-bottom:12px; }
+.source-heading h1 { margin:0; letter-spacing:0; }
+.source-tabs { flex-shrink:0; }
+.source-tabs :deep(.el-tabs__header) { margin:0 0 14px; }
+.source-tabs :deep(.el-tabs__content) { display:none; }
+.active-imports { margin-left:8px; font-size:11px; color:var(--el-color-primary); }
+.catalog-toolbar { margin-bottom:10px; gap:8px; }
+.catalog-search { width:min(100%, 270px); }
+.catalog-filter { width:136px; }
+.catalog-bulk { display:flex; flex-shrink:0; align-items:center; flex-wrap:wrap; gap:8px; min-height:43px; margin-bottom:8px; }
+.catalog-count { font-size:13px; color:var(--el-text-color-regular); }
+.catalog-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-left:auto; }
+.catalog-bulk .el-button { margin-left:0; }
+.catalog-table-wrap { flex:1; min-height:150px; }
+.catalog-panel { min-height:310px; }
 .catalog-pagination { margin-top: 10px; }
 .gallery-meta { display: flex; gap: 16px; margin: 12px 0; }
 .gallery-validation { margin-top: 12px; }
 .history-count{margin-left:8px;font-weight:600}.muted{font-size:12px}.field-help{font-size:12px;color:var(--el-text-color-secondary);margin-top:4px}
-.gallery-entry{cursor:pointer}.gallery-cell{display:flex;align-items:center;gap:8px}.gallery-status{border:0;background:transparent;padding:4px 0;color:#438fe1;cursor:pointer;font:inherit;text-align:left}.gallery-status:hover{text-decoration:underline}</style>
+.gallery-entry{cursor:pointer}.gallery-cell{display:flex;align-items:center;gap:8px}.gallery-status{border:0;background:transparent;padding:4px 0;color:var(--el-color-primary);cursor:pointer;font:inherit;text-align:left}.gallery-status:hover{text-decoration:underline}
+@media(max-width:800px) { .catalog-search { width:100%; } .catalog-filter { flex:1 1 105px; } .catalog-actions { margin-left:0; } }
+</style>

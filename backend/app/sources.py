@@ -25,9 +25,7 @@ _COLLECTED_SOURCE = """EXISTS (SELECT 1 FROM records r JOIN provenance p ON p.re
 
 _GALLERY_FILTERS = {"ready", "validated", "testing", "failed", "legacy", "alias", "none"}
 
-def list_sources(q: str = "", category: str = "", limit: int = 100, offset: int = 0,
-                 manual_available: bool = False, gallery: str = "", collected: str = ""):
-    limit = min(max(limit, 1), 500)
+def source_filters(q="", category="", gallery="", collected="", manual_available=False):
     if gallery and gallery not in _GALLERY_FILTERS:
         raise BusinessError(422, "未知的图库状态")
     if collected and collected not in {"yes", "no"}:
@@ -49,7 +47,13 @@ def list_sources(q: str = "", category: str = "", limit: int = 100, offset: int 
         clauses.append(f"NOT {_COLLECTED_SOURCE}")
     if manual_available:
         clauses.append("""NOT EXISTS (SELECT 1 FROM gallery_sources g WHERE g.source_id=s.id AND g.state!='legacy')""")
-    where = " WHERE " + " AND ".join(clauses)
+    return " WHERE " + " AND ".join(clauses), args
+
+
+def list_sources(q: str = "", category: str = "", limit: int = 100, offset: int = 0,
+                 manual_available: bool = False, gallery: str = "", collected: str = ""):
+    limit = min(max(limit, 1), 500)
+    where, args = source_filters(q, category, gallery, collected, manual_available)
     with storage.connect() as db:
         total = db.execute("SELECT COUNT(*) FROM sources s" + where, args).fetchone()[0]
         rows = db.execute("""SELECT s.*,
@@ -83,6 +87,7 @@ def source_duplicates(source_id: str, limit: int = 100, offset: int = 0):
 
 def patch_source(source_id: str, payload: SourcePatchInput):
     with storage.connect() as db:
+        db.lock(f"source:{source_id}")
         if not db.execute("SELECT 1 FROM sources WHERE id=? AND deleted_at=''", (source_id,)).fetchone():
             raise BusinessError(404, "来源不存在")
         db.execute("UPDATE sources SET extra_hosts=?,access_policy=?,updated_at=? WHERE id=?",
@@ -129,6 +134,7 @@ async def import_sources(file):
     indexes = {name: headers.index(name) for name in required}
     inserted = 0
     with storage.connect() as db:
+        db.lock("gallery-catalog")
         for row in values:
             name = str(row[indexes["来源名称"]] or "").strip() if len(row) > indexes["来源名称"] else ""
             if not name:

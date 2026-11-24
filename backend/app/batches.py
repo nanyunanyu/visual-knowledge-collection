@@ -387,13 +387,18 @@ def create_source_batch(payload: SourceBatchInput):
                 raise BusinessError(422, "所选来源中包含已删除或未知条目")
         for source_id in ids:
             discovery.check_manual_source(db, source_id)
-        batch_id=str(uuid4()); name=payload.name.strip() or f"采集批次 {datetime.now().strftime('%Y%m%d-%H%M%S')}"
-        project_id = projects.require_project(db, payload.project_id)
-        db.execute("INSERT INTO batches(id,name,created_at,source_name,status,target_images,project_id) VALUES(?,?,?,?,?,?,?)",
-                   (batch_id,name,storage.now(),f"手动选择 {len(ids)} 个来源","queued",payload.target_images,project_id))
-        db.executemany("INSERT INTO batch_sources(id,batch_id,source_id,updated_at) VALUES(?,?,?,?)",
-                       ((str(uuid4()),batch_id,source_id,storage.now()) for source_id in ids))
-        workers.submit(db, "manual_dispatch", scope=f"collect:{batch_id}", batch_id=batch_id)
+        return enqueue_manual_batch(db, payload, ids)
+
+
+def enqueue_manual_batch(db, payload, ids):
+    batch_id = str(uuid4())
+    name = payload.name.strip() or f"采集批次 {datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    project_id = projects.require_project(db, payload.project_id)
+    db.execute("INSERT INTO batches(id,name,created_at,source_name,status,target_images,project_id) VALUES(?,?,?,?,?,?,?)",
+               (batch_id,name,storage.now(),f"手动选择 {len(ids)} 个来源","queued",payload.target_images,project_id))
+    db.executemany("INSERT INTO batch_sources(id,batch_id,source_id,updated_at) VALUES(?,?,?,?)",
+                   ((str(uuid4()),batch_id,source_id,storage.now()) for source_id in ids))
+    workers.submit(db, "manual_dispatch", scope=f"collect:{batch_id}", batch_id=batch_id)
     return {"id":batch_id,"name":name,"status":"queued","sources":len(ids)}
 
 def _dispatch_batch(batch_id: str):

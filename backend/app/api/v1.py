@@ -1,9 +1,10 @@
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, File, Query, UploadFile
 from pydantic import Field
+from starlette.concurrency import run_in_threadpool
 
-from .. import batches, discovery, records, vision, workers
+from .. import batches, discovery, records, source_bulk, source_imports, vision, workers
 from ..errors import BusinessError
 from ..jobs import repository
 from .. import db
@@ -53,6 +54,36 @@ def run_source(source_id: str, payload: discovery.SourceRunInput):
 @router.post("/sources/resume-ready", status_code=202)
 def resume_ready_sources():
     return _queued(discovery.resume_ready_sources)
+
+
+@router.post("/sources/imports", status_code=202)
+async def upload_source_files(files: Annotated[list[UploadFile], File()]):
+    if not 1 <= len(files) <= source_imports.MAX_FILES:
+        raise BusinessError(422, f"一次请选择 1–{source_imports.MAX_FILES} 个文件")
+    accepted, rejected = [], []
+    for file in files:
+        try:
+            filename, kind = source_imports.file_info(file.filename)
+            data = await file.read(source_imports.MAX_BYTES + 1)
+            if not data:
+                raise BusinessError(400, "文件为空")
+            if len(data) > source_imports.MAX_BYTES:
+                raise BusinessError(413, "文件超过 20 MiB")
+            accepted.append((filename, kind, data))
+        except BusinessError as exc:
+            rejected.append({"filename": (file.filename or "未命名文件")[-255:], "reason": exc.detail})
+        finally:
+            await file.close()
+    items = await run_in_threadpool(source_imports.queue_files, accepted) if accepted else []
+    return {"items": items, "rejected": rejected}
+
+
+router.add_api_route("/sources/imports", source_imports.list_imports, methods=["GET"])
+router.add_api_route("/sources/imports/{import_id}", source_imports.import_detail, methods=["GET"])
+router.add_api_route("/sources/imports/{import_id}/retry", source_imports.retry_import, methods=["POST"], status_code=202)
+router.add_api_route("/sources/imports/{import_id}/rows/{ordinal}", source_imports.correct_row, methods=["PATCH"])
+router.add_api_route("/sources/bulk/preview", source_bulk.preview, methods=["POST"])
+router.add_api_route("/sources/bulk/{preview_id}/execute", source_bulk.execute, methods=["POST"])
 
 
 @router.post("/records/{record_id}/generate", status_code=202)
@@ -110,6 +141,8 @@ def cancel_job(job_id: str):
         vision.cancel_review_vision()
     elif kind in {"vision_retry", "vision_recheck"}:
         vision.cancel_batch_vision(job["batch_id"])
+    elif kind == "source_import":
+        raise BusinessError(409, "来源导入任务不支持取消")
     else:
         batches.cancel_batch(job["batch_id"])
     return {"status": "cancelled"}
