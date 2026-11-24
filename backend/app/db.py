@@ -17,7 +17,7 @@ def now() -> str:
 
 def init_db() -> None:
     """Repair interrupted legacy work explicitly; never called during API startup."""
-    from .discovery import recover_legacy_jobs
+    from .collection.runs import recover_legacy_jobs
 
     with connect() as db:
         # Register hashes already present so new batches deduplicate against imported and earlier records.

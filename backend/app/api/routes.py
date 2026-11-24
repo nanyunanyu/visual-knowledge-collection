@@ -1,7 +1,14 @@
 from fastapi import File, UploadFile
 from starlette.responses import FileResponse, StreamingResponse
 
-from .. import batches, discovery, overview, projects, provider, records, settings, sources, vision
+from .. import config as settings
+from ..batches import projects, service as batches
+from ..collection import runs, search
+from ..infrastructure import provider
+from . import overview
+from ..records import service as records
+from ..vision import service as vision
+from ..sources import sources
 
 
 async def import_records(file: UploadFile = File(...)):
@@ -40,6 +47,7 @@ ROUTES = [
     ('/sources/import', 'POST', import_sources, {}),
     ('/import', 'POST', import_records, {}),
     ('/records', 'GET', records.list_records, {}),
+    ('/records/{record_id}/adjacent', 'GET', records.adjacent_record, {}),
     ('/records/{record_id}', 'GET', records.record_detail, {}),
     ('/images/{record_id}', 'GET', get_image, {}),
     ('/records/{record_id}', 'PATCH', records.edit_record, {}),
@@ -56,6 +64,7 @@ ROUTES = [
     ('/projects', 'GET', projects.list_projects, {}),
     ('/projects', 'POST', projects.create_project, {'status_code': 201}),
     ('/projects/{project_id}', 'PATCH', projects.rename_project, {}),
+    ('/projects/{project_id}', 'DELETE', projects.delete_project, {}),
     ('/batches/{batch_id}/project', 'PATCH', projects.assign_batch, {}),
     ('/batches/from-sources', 'POST', batches.create_source_batch, {}),
     ('/batches/{batch_id}/cancel', 'POST', batches.cancel_batch, {}),
@@ -64,11 +73,11 @@ ROUTES = [
     ('/batches/{batch_id}/sources', 'GET', batches.batch_source_status, {}),
     ('/batches/{batch_id}/sources/{source_id}/retry', 'POST', batches.retry_source, {}),
     ('/batches/{batch_id}/events', 'GET', batches.batch_events, {}),
-    ('/config/discovery/search-check', 'POST', discovery.test_search, {}),
-    ('/config/discovery', 'GET', discovery.get_config, {}),
-    ('/config/discovery', 'POST', discovery.save_config, {}),
-    ('/batches/discovery', 'POST', discovery.create_discovery, {'status_code': 202}),
-    ('/sources/resume-ready', 'POST', discovery.resume_ready_sources, {'status_code': 202}),
-    ('/sources/{source_id}/run', 'POST', discovery.run_source, {'status_code': 202}),
-    ('/sources/{source_id}/schedule', 'PATCH', discovery.pause_source, {}),
+    ('/config/discovery/search-check', 'POST', search.test_search, {}),
+    ('/config/discovery', 'GET', search.get_config, {}),
+    ('/config/discovery', 'POST', search.save_config, {}),
+    ('/batches/discovery', 'POST', search.create_discovery, {'status_code': 202}),
+    ('/sources/resume-ready', 'POST', runs.resume_ready_sources, {'status_code': 202}),
+    ('/sources/{source_id}/run', 'POST', runs.run_source, {'status_code': 202}),
+    ('/sources/{source_id}/schedule', 'PATCH', runs.pause_source, {}),
 ]

@@ -8,8 +8,11 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import batches, db as storage, discovery, projects, settings, sources
-from .errors import BusinessError
+from .. import config as settings, db as storage
+from ..batches import projects, service as batches
+from ..collection import runs
+from ..errors import BusinessError
+from . import sources
 
 Id = Annotated[str, Field(min_length=1, max_length=100)]
 JsonModel = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -186,7 +189,7 @@ def execute(preview_id: str):
                 source_id = item["id"]
                 if payload.action == "run_now":
                     try:
-                        result["batch_ids"].append(discovery._enqueue_source(db, source_id, revalidate=False))
+                        result["batch_ids"].append(runs._enqueue_source(db, source_id, revalidate=False))
                     except BusinessError as exc:
                         result["skipped"].append(item | {"reason": exc.detail})
                         continue

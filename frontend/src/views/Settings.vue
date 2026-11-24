@@ -201,8 +201,8 @@ onMounted(load);
       <el-button type="primary" :loading="savingSchedule" @click="saveSchedule">保存续采设置</el-button>
     </el-form>
   </section>
-  <section class="panel provider-form"><div class="section-heading"><div><h2>采集策略</h2><p>决定采集入口是否按许可/授权状态拦截；默认放开，许可核验在复核与导出阶段把关。</p></div><el-tag :type="collector.policy==='open'?'success':'warning'">{{collector.policy==='open'?'开放尝试':'严格拦截'}}</el-tag></div>
-    <el-form label-position="top" :disabled="loading || collectorSaving" @submit.prevent><el-form-item label="授权判断模式"><el-select v-model="collector.policy" style="width:100%"><el-option label="开放尝试：任意来源都进入采集，失败只记真实硬原因" value="open"/><el-option label="严格拦截：保留旧的申请/采购/授权关键词拦截" value="strict"/></el-select><div class="field-help">导出闸门不受此开关影响：未核验许可的记录始终不能进入正式 CSV。</div></el-form-item>
+  <section class="panel provider-form"><div class="section-heading"><div><h2>采集策略</h2><p>决定采集入口是否按许可/授权状态拦截；默认放开。许可和署名为可选的内部追溯，不作为导出条件。</p></div><el-tag :type="collector.policy==='open'?'success':'warning'">{{collector.policy==='open'?'开放尝试':'严格拦截'}}</el-tag></div>
+    <el-form label-position="top" :disabled="loading || collectorSaving" @submit.prevent><el-form-item label="授权判断模式"><el-select v-model="collector.policy" style="width:100%"><el-option label="开放尝试：任意来源都进入采集，失败只记真实硬原因" value="open"/><el-option label="严格拦截：保留旧的申请/采购/授权关键词拦截" value="strict"/></el-select><div class="field-help">此开关只影响采集入口。已通过审核且图片检查通过的记录可以导出，不要求填写许可或署名。</div></el-form-item>
     <div class="collector-grid">
       <el-form-item label="单张图片下载上限 (MiB)"><el-input-number v-model="collector.max_image_mib" :min="1" :max="100" :precision="0" controls-position="right" /></el-form-item>
     </div>
@@ -221,7 +221,7 @@ onMounted(load);
     <el-form-item label="允许私网 / 本地镜像地址"><el-switch v-model="collector.allow_private_hosts"/><div class="field-help">默认关闭。仅在内网镜像或本地试点需要时开启。</div></el-form-item>
     <div class="toolbar"><el-button type="primary" :loading="collectorSaving" @click="saveCollector">保存采集策略</el-button></div></el-form>
   </section>
-  <el-alert title="模型生成的审核与知识点仅作为建议，记录仍保持待复核状态；需人工核验许可后才能正式导出。采集阶段访问所选来源的公网页面、JSON 与 sitemap，不执行模型生成的代码，也不绕过登录、验证码或付费墙。" type="info" :closable="false" />
+  <el-alert title="模型生成的审核与知识点仅作为建议，记录仍保持待复核状态。许可和署名为可选的内部追溯，不作为导出条件。采集阶段访问所选来源的公网页面、JSON 与 sitemap，不执行模型生成的代码，也不绕过登录、验证码或付费墙。" type="info" :closable="false" />
 </template>
 
 <style scoped>

@@ -7,8 +7,9 @@ from pathlib import Path, PurePosixPath
 from urllib.error import URLError
 from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 from PIL import Image
-from . import constants, fetch, agent
-from . import settings as config_store
+from .. import constants
+from .. import config as config_store
+from ..infrastructure import agent, fetch
 
 _CHROME_TOKENS = {"logo", "icon", "favicon", "sprite", "banner"}
 

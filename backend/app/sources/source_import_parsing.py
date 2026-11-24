@@ -11,8 +11,10 @@ from dataclasses import dataclass
 
 from openpyxl import load_workbook
 
-from . import agent, discovery, provider, settings
-from .errors import BusinessError
+from .. import config as settings
+from ..collection import search as discovery
+from ..infrastructure import agent, provider
+from ..errors import BusinessError
 
 FORMATS = {"xlsx", "csv", "md", "txt"}
 FIELDS = ("name", "url", "category", "disciplines", "image_types", "estimated_scale", "license", "acquisition", "priority", "notes")

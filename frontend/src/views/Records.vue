@@ -1,24 +1,35 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox, type TableInstance } from "element-plus";
 import { MagicStick } from "@element-plus/icons-vue";
-import { api, JobFailed, waitForJob, statusText, statusType, visionLabels, type Annotation, type Data, type ReviewVisionJob, type VisionResult, type VisionState } from "../api";
+import { api, statusText, statusType, visionLabels, type Data, type ReviewVisionJob, type VisionState } from "../api";
 const props = defineProps<{ qualityOnly?: boolean }>();
 const route = useRoute();
+const router = useRouter();
 const data = ref<{items: Data[]; total: number; vision_eligible: number}>({ items: [], total: 0, vision_eligible: 0 });
-const loading = ref(false), q = ref(""), status = ref(""), visionFilter = ref(""), page = ref(1), pageSize = 50;
+const loading = ref(false), q = ref(String(route.query.q || "")), status = ref(String(route.query.status || "")), visionFilter = ref(String(route.query.vision_state || "")), page = ref(1), pageSize = 50;
+const batchId = ref(String(route.query.batch_id || ""));
+const batches = ref<Data[]>([]);
 const table = ref<TableInstance>(), selected = ref<Data[]>([]), submitting = ref(false);
 const job = ref<ReviewVisionJob | null>(null), jobError = ref(""), stopping = ref(false);
 const jobRunning = computed(() => job.value?.status === "running");
 let listRequest = 0, jobRequest = 0, timer: number | undefined;
-const detailOpen = ref(false), saving = ref(false), generating = ref(false), record = ref<Data | null>(null);
-const suggestion = ref<Annotation | null>(null);
-const form = reactive({ discipline: "", subfield: "", image_type: "", knowledge_point: "", description: "" });
-const license = reactive({ source_url: "", source_name: "", license: "", attribution: "", usage_scope: "internal_research", license_verified: false, reviewer: "", note: "", quality_override_confirmed: false });
-const filters = computed(() => ({ batch_id: String(route.query.batch_id || ""), status: status.value, q: q.value.trim(),
-  quality: props.qualityOnly ? "review" : "", vision_state: props.qualityOnly ? "" : visionFilter.value }));
+const listPath = computed(() => props.qualityOnly ? "/quality" : "/records");
+const filters = computed(() => ({ batch_id: batchId.value || "", status: status.value || "", q: q.value.trim(),
+  quality: props.qualityOnly ? "review" : "", vision_state: props.qualityOnly ? "" : (visionFilter.value || "") }));
 const query = computed(() => `/records?${new URLSearchParams({ ...filters.value, limit: String(pageSize), offset: String((page.value - 1) * pageSize) })}`);
+function listQuery() {
+  const query: Record<string, string> = {};
+  if (batchId.value) query.batch_id = batchId.value;
+  if (status.value) query.status = status.value;
+  if (q.value.trim()) query.q = q.value.trim();
+  if (!props.qualityOnly && visionFilter.value) query.vision_state = visionFilter.value;
+  return query;
+}
+function batchLabel(batch: Data) {
+  return batch.project_name && batch.project_name !== "未分组" ? `${batch.project_name} · ${batch.name}` : batch.name;
+}
 async function load(background = false) {
   const request = ++listRequest;
   if (!background) loading.value = true;
@@ -82,52 +93,27 @@ async function stopVision() {
   } catch (e) { ElMessage.error((e as Error).message); }
   finally { stopping.value = false; void refreshJob(); }
 }
-function open(row: Data) { record.value = { ...row }; suggestion.value = null; for (const key of Object.keys(form) as (keyof typeof form)[]) form[key] = row[key] || ""; for (const key of Object.keys(license) as (keyof typeof license)[]) (license as any)[key] = row[key] ?? (key === "usage_scope" ? "internal_research" : ["license_verified", "quality_override_confirmed"].includes(key) ? false : ""); detailOpen.value = true; }
-async function saveText() { if (!record.value) return; saving.value = true; try { await api(`/records/${encodeURIComponent(record.value.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) }); ElMessage.success("标注已保存"); await load(); } catch (e) { ElMessage.error((e as Error).message); } finally { saving.value = false; } }
-async function review(next: "approved" | "rejected" | "pending") { if (!record.value) return; saving.value = true; try { await api(`/records/${encodeURIComponent(record.value.id)}/review`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...license, status: next }) }); ElMessage.success(next === "approved" ? "记录已通过审核" : next === "rejected" ? "记录已拒绝" : "记录已退回待复核"); await load(); } catch (e) { ElMessage.error((e as Error).message); } finally { saving.value = false; } }
-const visionJobStorage = "workbench.record-vision";
-const generationPolling = new AbortController();
-async function generate(existing?: { id: string; recordId: string }) {
-  if (!record.value) return;
-  const current = record.value;
-  const previous = { ...form };
-  generating.value = true;
-  try {
-    const id = existing?.id || (await api<{ job_id: string }>(`/records/${encodeURIComponent(current.id)}/generate`, { method: "POST" })).job_id;
-    sessionStorage.setItem(visionJobStorage, JSON.stringify({ id, recordId: current.id }));
-    const result = await waitForJob<VisionResult>(id, generationPolling.signal);
-    sessionStorage.removeItem(visionJobStorage);
-    if (detailOpen.value && record.value === current) {
-      current.vision_state = result.vision_state;
-      current.vision_note = result.vision_note;
-      current.vision_error = result.vision_error;
-      suggestion.value = result.discarded ? null : result.suggestion;
-      if (result.applied && result.suggestion && (Object.keys(previous) as (keyof Annotation)[]).every(key => form[key] === previous[key] && previous[key] === current[key])) {
-        Object.assign(current, result.suggestion);
-        Object.assign(form, result.suggestion);
-        suggestion.value = null;
-      }
-      if (result.discarded) ElMessage.info("记录已由人工更新，本次 AI 结果未采纳");
-    }
-    await load();
-  } catch (e) {
-    if (e instanceof JobFailed) sessionStorage.removeItem(visionJobStorage);
-    if ((e as Error).name !== "AbortError") ElMessage.error((e as Error).message);
-  } finally { generating.value = false; }
+function open(row: Data) {
+  router.push({ path: `${listPath.value}/${encodeURIComponent(row.id)}`, query: listQuery() });
 }
-function useSuggestion() { if (suggestion.value) Object.assign(form, suggestion.value); suggestion.value = null; }
-onMounted(async () => {
-  const saved = sessionStorage.getItem(visionJobStorage);
-  if (!saved) return;
-  const task = JSON.parse(saved) as { id: string; recordId: string };
-  try {
-    open(await api(`/records/${encodeURIComponent(task.recordId)}`));
-    await generate(task);
-  } catch {
-    sessionStorage.removeItem(visionJobStorage);
-  }
+watch([batchId, status, q, visionFilter], () => {
+  if (route.path !== listPath.value) return;
+  if (typeof batchId.value !== "string") { batchId.value = ""; return; }
+  const next = listQuery();
+  const same = (["batch_id", "status", "q", "vision_state"] as const).every(key => String(route.query[key] || "") === (next[key] || ""));
+  if (!same) router.replace({ path: listPath.value, query: next });
 });
-onUnmounted(() => generationPolling.abort());
+watch(() => route.query, () => {
+  if (route.path !== listPath.value) return;
+  const nextBatch = String(route.query.batch_id || "");
+  const nextStatus = String(route.query.status || "");
+  const nextVision = String(route.query.vision_state || "");
+  const nextQ = String(route.query.q || "");
+  if (batchId.value !== nextBatch) batchId.value = nextBatch;
+  if (status.value !== nextStatus) status.value = nextStatus;
+  if (visionFilter.value !== nextVision) visionFilter.value = nextVision;
+  if (q.value.trim() !== nextQ) q.value = nextQ;
+});
 watch(filters, () => { page.value = 1; }, { flush: "sync" });
 watch(query, () => { clearSelection(); void load(); }, { immediate: true });
 function syncPolling() {
@@ -137,14 +123,27 @@ function syncPolling() {
     timer = window.setInterval(refreshJob, 2500);
   }
 }
+onMounted(async () => {
+  try { batches.value = await api<Data[]>("/batches"); }
+  catch (e) { ElMessage.error((e as Error).message); }
+  const saved = sessionStorage.getItem("workbench.record-vision");
+  if (!saved) return;
+  try {
+    const task = JSON.parse(saved) as { recordId?: string };
+    if (task.recordId) router.replace({ path: `${listPath.value}/${encodeURIComponent(task.recordId)}`, query: listQuery() });
+  } catch { sessionStorage.removeItem("workbench.record-vision"); }
+});
 onMounted(syncPolling);
 watch(() => props.qualityOnly, syncPolling);
 onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++listRequest; ++jobRequest; });
 </script>
 <template>
-  <div class="page-heading"><div><h1>{{ qualityOnly ? "质量门禁" : "图文审核" }}</h1><p>核对单一知识点是否由图像证据支撑，并补全来源许可信息。</p></div><el-tag effect="plain">{{ data.total || 0 }} 条记录</el-tag></div>
+  <div class="page-heading"><div><h1>{{ qualityOnly ? "质量门禁" : "图文审核" }}</h1><p>核对单一知识点是否由图像证据支撑。来源许可和署名可以留空。</p></div><el-tag effect="plain">{{ data.total || 0 }} 条记录</el-tag></div>
   <section class="panel records-panel">
     <div class="toolbar records-toolbar">
+      <el-select v-model="batchId" filterable clearable placeholder="全部批次的审核记录" aria-label="批次审核记录" class="records-batch">
+        <el-option v-for="batch in batches" :key="batch.id" :label="batchLabel(batch)" :value="batch.id" />
+      </el-select>
       <el-input v-model="q" clearable aria-label="搜索记录" placeholder="搜索知识点、说明或文件名" class="records-search"/>
       <el-select v-model="status" clearable placeholder="全部审核状态" aria-label="审核状态" class="records-filter"><el-option label="待复核" value="pending"/><el-option label="已通过" value="approved"/><el-option label="已拒绝" value="rejected"/></el-select>
       <el-select v-if="!qualityOnly" v-model="visionFilter" clearable placeholder="全部 AI 状态" aria-label="AI 处理状态" class="records-filter">
@@ -186,28 +185,12 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
     </div>
     <el-pagination v-if="data.total > pageSize" v-model:current-page="page" :page-size="pageSize" :total="data.total" :pager-count="5" layout="prev, pager, next" class="records-pagination"/>
   </section>
-  <el-dialog v-model="detailOpen" :title="record ? `${record.id} · ${record.file}` : '记录详情'" width="min(980px, calc(100vw - 32px))" align-center class="workspace-dialog">
-    <template v-if="record"><div class="review-layout"><div class="review-image-wrap"><img class="review-image" :src="`/api/v1/images/${encodeURIComponent(record.id)}`" :alt="record.file"/><div class="quality-card"><b>图片质量检查</b><el-tag :type="statusType[record.quality]">{{ statusText[record.quality] || record.quality }}</el-tag><p>{{ record.quality_note || "—" }}</p></div><div class="quality-card"><b>导出许可门槛</b><el-tag :type="record.license_verified && record.license ? 'success' : 'warning'">{{ record.license_verified && record.license ? "许可已核验" : "待补全许可" }}</el-tag><p>只有审核通过且许可已核验的记录才能导出。</p></div></div>
-      <div class="review-form"><div class="section-heading"><div><h2>图文标注</h2><p>固定 7 列导出格式；文本用中文。</p></div><div class="review-heading-actions"><el-button v-if="jobRunning" type="danger" plain :loading="stopping" @click="stopVision">停止识别</el-button><el-button :icon="MagicStick" :loading="generating" :disabled="record.quality === 'reject' || ['unrelated','uncertain'].includes(record.vision_state)" @click="generate()">AI 生成建议</el-button></div></div>
-        <div v-if="record.vision_state && record.vision_state !== 'not_applicable'" class="vision-status" aria-live="polite">
-          <b>AI 处理：{{ visionLabels[record.vision_state as VisionState] }}</b><p v-if="record.vision_note">识别依据：{{ record.vision_note }}</p>
-          <el-alert v-if="record.vision_error" :title="record.vision_error" type="error" :closable="false" />
-        </div>
-        <section v-if="suggestion" class="vision-preview" aria-label="AI 建议预览">
-          <div class="section-heading"><h3>AI 建议</h3><el-button size="small" @click="useSuggestion">填入标注</el-button></div>
-          <p class="muted">{{ suggestion.discipline }} / {{ suggestion.subfield }} · {{ suggestion.image_type }}</p>
-          <p><b>{{ suggestion.knowledge_point }}</b></p><p>{{ suggestion.description }}</p>
-        </section>
-        <el-form label-position="top"><el-form-item label="大类"><el-input v-model="form.discipline"/></el-form-item><el-form-item label="学科"><el-input v-model="form.subfield"/></el-form-item><el-form-item label="图像类型"><el-input v-model="form.image_type"/></el-form-item><el-form-item label="单一主知识点"><el-input v-model="form.knowledge_point"/></el-form-item><el-form-item label="图像依据与知识解析"><el-input v-model="form.description" type="textarea" :rows="8" maxlength="10000" show-word-limit/></el-form-item></el-form><el-button :loading="saving" @click="saveText">保存标注</el-button>
-        <el-divider/><div class="section-heading"><div><h2>来源与许可（内部追溯）</h2><p>这些元数据不会写入主 CSV。</p></div></div><el-form label-position="top"><el-form-item label="来源名称"><el-input v-model="license.source_name"/></el-form-item><el-form-item label="来源 URL"><el-input v-model="license.source_url"/></el-form-item><el-form-item label="许可"><el-input v-model="license.license" placeholder="例如 CC BY 4.0；未核实请明确填写待核"/></el-form-item><el-form-item label="署名要求"><el-input v-model="license.attribution"/></el-form-item><el-form-item label="用途范围"><el-select v-model="license.usage_scope"><el-option label="内部研究" value="internal_research"/><el-option label="可商用" value="commercial"/><el-option label="仅测试样例" value="sample_only"/></el-select></el-form-item><el-checkbox v-model="license.license_verified">我已核验该来源许可与用途范围</el-checkbox><el-checkbox v-if="record.quality !== 'pass'" v-model="license.quality_override_confirmed" class="quality-override">图像检查提示需确认；我已核对原图，内容清晰、相关且无重复</el-checkbox><el-form-item label="复核人"><el-input v-model="license.reviewer"/></el-form-item><el-form-item label="复核备注"><el-input v-model="license.note" type="textarea" :rows="2"/></el-form-item></el-form>
-        <div class="review-actions"><el-button type="danger" plain :loading="saving" @click="review('rejected')">拒绝</el-button><el-button @click="review('pending')">退回待复核</el-button><el-button type="primary" :loading="saving" @click="review('approved')">通过并允许导出</el-button></div>
-      </div></div></template>
-  </el-dialog>
 </template>
 
 <style scoped>
 .records-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; margin-bottom: 0; padding-bottom: 14px; }
 .records-toolbar { flex-shrink: 0; }
+.records-batch { width: min(280px, 100%); }
 .records-search { width: min(320px, 100%); }
 .records-filter { width: min(166px, 100%); }
 .records-bulk, .records-job-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
@@ -219,7 +202,4 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
 .vision-error-text { color: var(--el-color-danger); }
 .records-pagination { justify-content: flex-end; padding-top: 10px; }
 .records-table-wrap { flex: 1; min-height: 0; width: 100%; }
-.review-heading-actions { display: flex; gap: 8px; }
-.vision-status, .vision-preview { border-top: 1px solid var(--el-border-color-light); padding: 12px 0; overflow-wrap: anywhere; }
-.vision-status p, .vision-preview p { margin: 6px 0; }
 </style>

@@ -26,9 +26,8 @@ const ungrouped = "ungrouped";
 const projects = ref<Project[]>([]), projectFilter = ref(""), batchQuery = ref(""), statusFilter = ref("");
 const batchPage = ref(1), batchPageSize = 25;
 const batchProject = ref(ungrouped);
-const projectDialog = ref(false), editingProject = ref<Project | null>(null), projectName = ref("");
+const projectDialog = ref(false), manageProjects = ref(false), editingProject = ref<Project | null>(null), projectName = ref("");
 const movingBatch = ref<Data | null>(null), destination = ref(ungrouped), savingProject = ref(false);
-const activeProject = computed(() => projects.value.find(project => project.id === projectFilter.value));
 const filteredRows = computed(() => {
   const query = batchQuery.value.trim().toLowerCase();
   return rows.value.filter(row => (!projectFilter.value || row.project_id === projectFilter.value)
@@ -73,6 +72,23 @@ async function saveProject() {
     projectFilter.value = saved.id;
     batchQuery.value = statusFilter.value = "";
     ElMessage.success(project ? "项目已重命名" : "项目已创建");
+    await load();
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { savingProject.value = false; }
+}
+async function removeProject(project: Project) {
+  if (project.id === ungrouped || savingProject.value) return;
+  const detail = project.batch_count
+    ? `删除「${project.name}」后，其中 ${project.batch_count} 个批次会移到「未分组」。`
+    : `删除空项目「${project.name}」。`;
+  try {
+    await ElMessageBox.confirm(detail, "删除项目", { type: "warning", confirmButtonText: "删除", cancelButtonText: "取消" });
+  } catch { return; }
+  savingProject.value = true;
+  try {
+    await api(`/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" });
+    if (projectFilter.value === project.id) projectFilter.value = "";
+    ElMessage.success(project.batch_count ? "项目已删除，批次已移到未分组" : "项目已删除");
     await load();
   } catch (e) { ElMessage.error((e as Error).message); }
   finally { savingProject.value = false; }
@@ -283,8 +299,7 @@ onUnmounted(stopPolling);
       <el-option label="全部项目" value="" />
       <el-option v-for="project in projects" :key="project.id" :label="`${project.name}（${project.batch_count}）`" :value="project.id" />
     </el-select>
-    <el-button v-if="activeProject && activeProject.id !== ungrouped" @click="editProject(activeProject)">重命名项目</el-button>
-    <el-button @click="editProject()">新建项目</el-button>
+    <el-button @click="manageProjects = true">项目管理</el-button>
     <el-input v-model="batchQuery" clearable placeholder="搜索批次名称或来源" aria-label="搜索批次" class="batch-query" />
     <el-select v-model="statusFilter" aria-label="按状态筛选" class="status-filter">
       <el-option label="全部状态" value="" />
@@ -321,7 +336,23 @@ onUnmounted(stopPolling);
   <el-pagination v-if="filteredRows.length > batchPageSize" v-model:current-page="batchPage" :page-size="batchPageSize"
     :total="filteredRows.length" layout="total, prev, pager, next" class="batch-pagination" />
 </section>
-<el-dialog v-model="projectDialog" :title="editingProject ? '重命名项目' : '新建项目'" width="min(420px, calc(100vw - 32px))" align-center>
+<el-dialog v-model="manageProjects" title="项目管理" width="min(640px, calc(100vw - 32px))" align-center class="workspace-dialog">
+  <div class="project-manage-bar"><el-button type="primary" @click="editProject()">新建项目</el-button></div>
+  <el-table :data="projects" empty-text="还没有项目">
+    <el-table-column prop="name" label="项目名称" min-width="180" show-overflow-tooltip />
+    <el-table-column prop="batch_count" label="批次数" width="90" />
+    <el-table-column label="操作" width="150">
+      <template #default="{ row }">
+        <template v-if="row.id !== ungrouped">
+          <el-button link type="primary" @click="editProject(row)">重命名</el-button>
+          <el-button link type="danger" :disabled="savingProject" @click="removeProject(row)">删除</el-button>
+        </template>
+        <span v-else class="muted">系统项目</span>
+      </template>
+    </el-table-column>
+  </el-table>
+</el-dialog>
+<el-dialog v-model="projectDialog" :title="editingProject ? '重命名项目' : '新建项目'" width="min(420px, calc(100vw - 32px))" align-center append-to-body>
   <el-form label-position="top" @submit.prevent="saveProject">
     <el-form-item label="项目名称"><el-input v-model="projectName" maxlength="120" /></el-form-item>
   </el-form>
@@ -463,6 +494,7 @@ onUnmounted(stopPolling);
 .batch-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; }
 .batch-filters .el-button + .el-button { margin-left: 0; }
 .project-filter { width: 200px; }
+.project-manage-bar { display: flex; justify-content: flex-end; margin-bottom: 12px; }
 .batch-query { width: 220px; }
 .status-filter { width: 128px; }
 .batch-pagination { margin-top: 16px; }

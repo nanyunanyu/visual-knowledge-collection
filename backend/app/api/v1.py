@@ -4,7 +4,12 @@ from fastapi import APIRouter, File, Query, UploadFile
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import batches, discovery, records, source_bulk, source_imports, vision, workers
+from .. import workers
+from ..batches import service as batches
+from ..collection import runs, search
+from ..records import service as records
+from ..vision import service as vision
+from ..sources import source_bulk, source_imports
 from ..errors import BusinessError
 from ..jobs import repository
 from .. import db
@@ -16,7 +21,7 @@ class ManualBatch(batches.SourceBatchInput):
     kind: Literal["manual"]
 
 
-class DiscoveryBatch(discovery.DiscoveryInput):
+class DiscoveryBatch(search.DiscoveryInput):
     kind: Literal["discovery"]
 
 
@@ -32,7 +37,7 @@ def _queued(action, *args):
 
 @router.post("/batches", status_code=202)
 def create_batch(payload: Annotated[ManualBatch | DiscoveryBatch, Field(discriminator="kind")]):
-    action = batches.create_source_batch if payload.kind == "manual" else discovery.create_discovery
+    action = batches.create_source_batch if payload.kind == "manual" else search.create_discovery
     return _queued(action, payload)
 
 
@@ -47,13 +52,13 @@ def retry_source(batch_id: str, source_id: str):
 
 
 @router.post("/sources/{source_id}/run", status_code=202)
-def run_source(source_id: str, payload: discovery.SourceRunInput):
-    return _queued(discovery.run_source, source_id, payload)
+def run_source(source_id: str, payload: runs.SourceRunInput):
+    return _queued(runs.run_source, source_id, payload)
 
 
 @router.post("/sources/resume-ready", status_code=202)
 def resume_ready_sources():
-    return _queued(discovery.resume_ready_sources)
+    return _queued(runs.resume_ready_sources)
 
 
 @router.post("/sources/imports", status_code=202)

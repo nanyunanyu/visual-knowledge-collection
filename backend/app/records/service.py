@@ -7,11 +7,11 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 from PIL import Image, ImageFilter, UnidentifiedImageError
-from .errors import BusinessError
+from ..errors import BusinessError
 from pydantic import BaseModel, Field
-from . import constants
-from . import db as storage
-from .infrastructure import images
+from .. import constants
+from .. import db as storage
+from ..infrastructure import images
 
 def log_event(db: storage.Transaction, record_id: str, action: str, detail: str = "") -> None:
     db.execute("INSERT INTO events(record_id,action,detail,created_at) VALUES(?,?,?,?)",
@@ -58,7 +58,6 @@ class ReviewInput(BaseModel):
     source_name: str = Field(default="", max_length=300)
     license: str = Field(default="", max_length=300)
     attribution: str = Field(default="", max_length=1000)
-    usage_scope: str = Field(default="internal_research", max_length=80)
     license_verified: bool = False
     quality_override_confirmed: bool = False
 
@@ -218,8 +217,37 @@ def list_records(batch_id: str = "", status: str = "", discipline: str = "", qua
             + where + " ORDER BY r.created_at DESC,r.id LIMIT ? OFFSET ?", [*args, limit, max(offset, 0)]).fetchall()
     return {"items": [storage.row_dict(r) for r in rows], "total": total, "vision_eligible": eligible}
 
+def adjacent_record(record_id: str, batch_id: str = "", status: str = "", discipline: str = "", quality: str = "",
+                     q: str = "", vision_state: constants.VisionFilter = ""):
+    """Neighbors follow the review list order: newest first, then id ascending."""
+    filters = RecordFilters(batch_id=batch_id, status=status, discipline=discipline,
+                            quality=quality, q=q, vision_state=vision_state)
+    clauses, args = _record_filters(filters)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    source = "FROM records r LEFT JOIN record_vision v ON v.record_id=r.id"
+    before = "(r.created_at>? OR (r.created_at=? AND r.id<?))"
+    after = "(r.created_at<? OR (r.created_at=? AND r.id>?))"
+    with storage.connect() as db:
+        current = db.execute("SELECT created_at FROM records WHERE id=?", (record_id,)).fetchone()
+        if current is None:
+            raise BusinessError(404, "未找到该记录")
+        created_at = current["created_at"]
+        link = " AND " if clauses else " WHERE "
+        key = (created_at, created_at, record_id)
+        prev_row = db.execute(
+            f"SELECT r.id {source}{where}{link}{before} ORDER BY r.created_at ASC, r.id DESC LIMIT 1",
+            (*args, *key)).fetchone()
+        next_row = db.execute(
+            f"SELECT r.id {source}{where}{link}{after} ORDER BY r.created_at DESC, r.id ASC LIMIT 1",
+            (*args, *key)).fetchone()
+        total = db.execute(f"SELECT COUNT(*) {source}{where}", args).fetchone()[0]
+        included = db.execute(f"SELECT 1 {source}{where}{link}r.id=? LIMIT 1", (*args, record_id)).fetchone()
+        before_count = db.execute(f"SELECT COUNT(*) {source}{where}{link}{before}", (*args, *key)).fetchone()[0]
+    return {"prev_id": prev_row["id"] if prev_row else None, "next_id": next_row["id"] if next_row else None,
+            "index": before_count + 1 if included else None, "total": total}
+
 def record_detail(record_id: str):
-    from .repositories import vision as vision_store
+    from ..repositories import vision as vision_store
     with storage.connect() as db:
         row = get_record(db, record_id)
         screened = vision_store.get(db, record_id)
@@ -248,8 +276,6 @@ def edit_record(record_id: str, payload: RecordEdit):
         return storage.row_dict(get_record(db, record_id))
 
 def review_record(record_id: str, payload: ReviewInput):
-    if payload.status == "approved" and (not payload.license.strip() or not payload.license_verified):
-        raise BusinessError(422, "通过发布前需填写许可并确认已核验；内部样例可以先填写“内部测试样例许可待核”。")
     if payload.status == "approved" and not (payload.source_name.strip() or payload.source_url.strip()):
         raise BusinessError(422, "通过发布前请填写来源名称或来源 URL")
     with storage.connect() as db:
@@ -260,9 +286,9 @@ def review_record(record_id: str, payload: ReviewInput):
         if payload.status == "approved" and current["quality"] != "pass" and not payload.quality_override_confirmed:
             raise BusinessError(422, "图片质量检查需人工确认；确认图片内容可辨后勾选人工覆盖")
         db.execute("""UPDATE provenance SET source_url=?,source_name=?,license=?,attribution=?,
-          usage_scope=?,verified=? WHERE record_id=?""",
+          verified=? WHERE record_id=?""",
           (payload.source_url, payload.source_name, payload.license, payload.attribution,
-           payload.usage_scope, int(payload.license_verified), record_id))
+           int(payload.license_verified), record_id))
         db.execute("UPDATE records SET status=?,reviewer=?,review_note=?,updated_at=? WHERE id=?",
                    (payload.status, payload.reviewer, payload.note, storage.now(), record_id))
         if payload.status == "approved" and current["quality"] != "pass" and payload.quality_override_confirmed:
@@ -276,12 +302,11 @@ def export_batch(batch_id: str):
         batch = db.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
         if batch is None:
             raise BusinessError(404, "未找到批次")
-        rows = db.execute("""SELECT r.* FROM records r JOIN provenance p ON p.record_id=r.id
-          WHERE r.batch_id=? AND r.status='approved' AND r.quality='pass' AND p.verified=1
-          AND p.license!='' AND p.usage_scope='internal_research'
+        rows = db.execute("""SELECT r.* FROM records r
+          WHERE r.batch_id=? AND r.status='approved' AND r.quality='pass'
           ORDER BY r.id""", (batch_id,)).fetchall()
     if not rows:
-        raise BusinessError(409, "没有已通过审核且许可已核验的记录可导出")
+        raise BusinessError(409, "没有已通过审核的记录可导出")
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         csv_buf = io.StringIO(newline="")

@@ -22,7 +22,8 @@ html.dark{color-scheme:dark;color:#d7e6f5;background:#101b29;--el-color-primary:
 
 .page-records,.page-quality{display:flex;flex-direction:column;height:calc(100dvh - 77px);padding-top:22px;padding-bottom:18px}
 .page-records>.page-heading,.page-quality>.page-heading{flex-shrink:0}
-@media(max-width:800px){.page-records,.page-quality{height:calc(100dvh - 60px);padding-top:14px;padding-bottom:12px}}
+.page-record-detail{height:calc(100dvh - 77px);overflow-y:auto;padding-top:22px;padding-bottom:18px}
+@media(max-width:800px){.page-records,.page-quality,.page-record-detail{height:calc(100dvh - 60px);padding-top:14px;padding-bottom:12px}}
 
 .page-settings{height:calc(100dvh - 77px);min-height:0;overflow-y:auto;scrollbar-gutter:stable}
 @media(max-width:800px){

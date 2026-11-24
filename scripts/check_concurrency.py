@@ -29,17 +29,17 @@ def main():
             response = client.post("/batches", json={"kind": "manual", "source_ids": [key]})
             response.raise_for_status()
 
-    # Wait for each collection slot and both vision slots to become active.
+    # Wait for each collection slot and all vision slots to become active.
     with httpx.Client(base_url=endpoint, timeout=15, trust_env=False) as client:
         for _ in range(60):
             with db.connect() as connection:
                 collectors = connection.execute("SELECT count(*) FROM jobs WHERE kind='manual_dispatch' AND status='running'").fetchone()[0]
                 vision = connection.execute("SELECT count(*) FROM jobs WHERE kind='vision_auto' AND status='running'").fetchone()[0]
-            if collectors == 4 and vision == 2:
+            if collectors == 4 and vision == 4:
                 break
             sleep(0.5)
         else:
-            raise RuntimeError(f"Expected 4 collection and 2 vision jobs, got {collectors} and {vision}")
+            raise RuntimeError(f"Expected 4 collection and 4 vision jobs, got {collectors} and {vision}")
         before = client.get("/dashboard").json()["records"]
         record_ids = [row["id"] for row in client.get("/records").json()["items"]]
         assert record_ids

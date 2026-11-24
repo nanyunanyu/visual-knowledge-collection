@@ -7,8 +7,8 @@ import tempfile
 import time
 from typing import Any
 from pathlib import Path, PurePosixPath
-from . import settings as config_store
-from .jobs.repository import before_external_call
+from .. import config as config_store
+from ..jobs.repository import before_external_call
 
 def _codex_object_schema(**properties: dict[str, Any]) -> dict[str, Any]:
     return {

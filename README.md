@@ -16,7 +16,7 @@ docker compose up -d --build --wait
 
 - FastAPI 启动 4 个 HTTP 进程。HTTP 路由位于 `backend/app/api/`，通过业务服务调用采集、图库、审核和配置模块。
 - 采集 Worker 有 4 个执行槽。它处理手选来源、图库发现、续采和入库前的相关性筛查。通过筛查的图片与后续视觉生成任务在同一事务内入库。
-- 视觉 Worker 有 2 个执行槽。它处理图片生成、人工触发的复核和失败补跑。
+- 视觉 Worker 有 4 个执行槽。它处理图片生成、人工触发的复核和失败补跑。
 - Beat 调度维护 Worker。业务写入与待投递任务同一事务提交，维护 Worker 将任务投递到 Redis 并检查超时租约。重复消息由 PostgreSQL 的任务状态和执行序号去重。中断的付费调用进入失败状态供手动重试。已经保存断点且本轮尚未发起外部模型调用的图库任务可自动恢复。
 - SQLAlchemy 管理 PostgreSQL 事务和连接池。Alembic 独立升级数据库。采集和审核相关的查询与写入由各业务模块及 `backend/app/repositories/` 管理。图像落盘与采集审计由共享入库服务处理。
 
@@ -117,11 +117,11 @@ VISION_MODEL=your-vision-model
 
 - 每个 ZIP 必须含且仅含一份 CSV，字段和顺序固定为 `id,file,discipline,subfield,image_type,knowledge_point,description`，UTF-8 编码。
 - 支持 JPEG/PNG；单 ZIP 最大 100 MB，最多 5000 条，每张图片最大 30 MB。
-- 图片来源和许可仅用于内部追溯，不会加入正式 7 列 CSV。导出仅包含已通过复核、许可已填写且已确认核验的记录。
+- 图片来源、许可和署名仅用于内部追溯，不会加入正式 7 列 CSV。导出包含已通过复核且图片检查通过的记录，不要求填写许可或署名。
 - 采集入口默认不按许可/授权状态拦截：`collector.policy=open` 时任意来源都会进入适配与采集尝试，`acquisition` 里的申请/采购/授权提示只写入事件供参考。`strict` 可恢复旧的拦截行为。
 - 每来源不设采集张数上限，单批不设图片总容量上限。可在「设置 → 采集策略」配置单张图片下载上限（默认 20 MiB，可设 1–100 MiB）和原图最低分辨率（默认不限，支持 720p、1080p、自定义长短边）。横图和竖图都按长边和短边判定，不达标直接跳过。下载和分辨率设置由来源任务启动时读取。
 - 保留 JSON 翻页上限和请求间隔。采集器限制域名、跳转次数和响应大小，默认禁止私网/非公网地址（可用 `collector.allow_private_hosts` 为内网镜像单独开启）；需要登录、验证码或付费的来源在无凭据时记录硬失败原因，不尝试绕过访问控制。
-- 许可核验是导出前置条件：未核验记录不会进入正式 7 列 CSV，授权判断从采集入口前移到复核与导出闸门。
+- 许可和署名可以留空。导出只看复核是否通过以及图片检查是否通过，不再把许可核验或用途范围当作前置条件。
 - 内置执行器支持公开 HTML（含 `srcset`、`og:image`、`<a>` 直链兜底）、模型声明的 `json_list` 分页接口与 `sitemap.xml`，均只解析 JSON/XML 结构，不执行模型生成的任意代码。PDF、压缩包、HF/云桶等仍需后续实现固定适配器；不支持的响应类型记为 `partial` 事件而不终止整批。
 - Codex CLI 随镜像安装，由采集 Worker 启动。配置页的连接检查只验证模型 API，不验证 Codex CLI 能否运行批次，也不会在保存时自动发起模型调用。
 - Codex CLI 由采集 Worker 以只读 sandbox 启动，Worker 使用经过校验的适配规则。自主探索保存搜索轮次、候选和当前结果页，图库续采保存分页断点。维护 Worker 根据断点和任务状态恢复自主探索和续采。中断的旧批次复核、手选来源任务和单独发起的图库重新验证可手动重试。
@@ -135,5 +135,5 @@ VISION_MODEL=your-vision-model
 - `POST /api/v1/records/{id}/generate` 以及批次和审核任务提交返回 `202`。使用 `GET /api/v1/jobs/{id}` 查看状态和结果，使用 `GET /api/v1/jobs` 按批次、来源、记录或任务类型查找任务。
 - `GET /api/v1/dashboard`、`GET /api/v1/batches/{id}/sources`、`GET /api/v1/records` 分别提供仪表板、批次详情和分页审核记录。
 - `GET /api/v1/settings` 提供采集和模型配置摘要。`/api/v1/settings/discovery/search-check` 检查搜索配置。
-- `POST /api/v1/import` 接收图片与 CSV 的 ZIP，`POST /api/v1/sources/import` 接收来源 Excel。`GET /api/v1/export/{batch_id}` 下载已审核且许可已核验的记录。
+- `POST /api/v1/import` 接收图片与 CSV 的 ZIP，`POST /api/v1/sources/import` 接收来源 Excel。`GET /api/v1/export/{batch_id}` 下载已通过复核且图片检查通过的记录。
 - `POST /api/v1/sources/imports` 异步上传来源文件（multipart `files`），配套列表、详情、重试和单条修正；`POST /api/v1/sources/bulk/preview` 与 `POST /api/v1/sources/bulk/{id}/execute` 提供范围预览和确认执行。

@@ -1,5 +1,6 @@
 """Persist an accepted collection image and its audit trail in one transaction."""
-from .. import db, records
+from .. import db
+from ..records import service as records
 from ..infrastructure import images
 
 

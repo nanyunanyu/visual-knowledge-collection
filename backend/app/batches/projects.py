@@ -4,8 +4,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from .errors import BusinessError
-from . import db as storage
+from ..errors import BusinessError
+from .. import db as storage
 
 UNGROUPED_PROJECT_ID = "ungrouped"
 
@@ -56,6 +56,19 @@ def rename_project(project_id: str, payload: ProjectInput):
             raise BusinessError(409, "项目名称已存在")
         db.execute("UPDATE projects SET name=?,updated_at=? WHERE id=?", (name, storage.now(), project_id))
     return {"id": project_id, "name": name}
+
+
+def delete_project(project_id: str):
+    if project_id == UNGROUPED_PROJECT_ID:
+        raise BusinessError(409, "“未分组”是系统项目，不能删除")
+    with storage.connect() as db:
+        db.lock("project-names")
+        if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+            raise BusinessError(404, "项目不存在")
+        moved = db.execute("SELECT COUNT(*) FROM batches WHERE project_id=?", (project_id,)).fetchone()[0]
+        db.execute("UPDATE batches SET project_id=? WHERE project_id=?", (UNGROUPED_PROJECT_ID, project_id))
+        db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+    return {"ok": True, "moved_batches": moved}
 
 
 def assign_batch(batch_id: str, payload: BatchProjectInput):

@@ -29,7 +29,7 @@ services:
     command: [celery, -A, backend.tests.acceptance_worker, worker, -Q, collection, -c, '4', -l, INFO]
   vision:
     <<: *acceptance
-    command: [celery, -A, backend.tests.acceptance_worker, worker, -Q, vision, -c, '2', -l, INFO]
+    command: [celery, -A, backend.tests.acceptance_worker, worker, -Q, vision, -c, '4', -l, INFO]
 volumes:
   acceptance_images:
   acceptance_secrets:

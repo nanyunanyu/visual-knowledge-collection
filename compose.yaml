@@ -14,7 +14,8 @@ x-backend: &backend
     CELERY_BROKER_URL: redis://redis:6379/0
     DATA_DIR: /workbench/data
   volumes:
-    - ./data/images:/workbench/data/images
+    # Host symlink to smb://192.168.1.9/G/多学科视觉知识/data/images. Recreate it if Finder remounts G under a new /Volumes name.
+    - ${HOME}/mnt/vk-images:/workbench/data/images
     - ./data/.secrets:/workbench/data/.secrets
   depends_on:
     postgres:
@@ -75,7 +76,7 @@ services:
     shm_size: 512m
   vision:
     <<: *backend
-    command: [celery, -A, app.jobs.celery_app, worker, -Q, vision, -c, "2", -l, INFO, -n, "vision@%h"]
+    command: [celery, -A, app.jobs.celery_app, worker, -Q, vision, -c, "4", -l, INFO, -n, "vision@%h"]
     init: true
   maintenance:
     <<: *backend

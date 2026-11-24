@@ -1,6 +1,8 @@
 import shutil
 
-from . import db as storage, discovery, settings as config_store
+from .. import config as config_store
+from .. import db as storage
+from ..collection import search
 
 def health():
     return {"ok": True, "model_configured": config_store._public_profile("vision")["configured"],
@@ -9,7 +11,7 @@ def health():
 def config():
     return {"agent": config_store._public_profile("agent"), "vision": config_store._public_profile("vision"),
             "codex_cli_available": shutil.which("codex") is not None,
-            "collector": config_store._collector_options(), "discovery": discovery.config()}
+            "collector": config_store._collector_options(), "discovery": search.config()}
 
 def dashboard():
     with storage.connect() as db:

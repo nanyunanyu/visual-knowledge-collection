@@ -8,7 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
-from app import app, db, source_import_parsing as parsing
+from app import app, db
+from app.sources import source_import_parsing as parsing
 from app.jobs import repository, service
 
 client = TestClient(app)
@@ -151,7 +152,7 @@ def test_duplicate_alias_only_fills_blank_fields_and_preserves_existing():
 
 def test_rejected_files_missing_agent_and_worker_retry(monkeypatch):
     from app.errors import BusinessError
-    from app import source_imports
+    from app.sources import source_imports
 
     monkeypatch.setattr(source_imports, "MAX_BYTES", 100)
     monkeypatch.setattr(parsing.discovery, "_agent_connection", Mock(side_effect=BusinessError(503, "请配置主 Agent")))

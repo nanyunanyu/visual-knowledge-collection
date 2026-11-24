@@ -9,8 +9,9 @@ from typing import Any
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener, getproxies
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
-from . import constants, provider
-from . import settings as config_store
+from .. import constants
+from .. import config as config_store
+from . import provider
 
 
 def is_transient_error(exc: Exception) -> bool:

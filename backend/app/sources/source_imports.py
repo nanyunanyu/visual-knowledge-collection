@@ -6,8 +6,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import db as storage, workers
-from .errors import BusinessError
+from .. import db as storage, workers
+from ..errors import BusinessError
 from .source_import_parsing import FIELDS, FORMATS, canonical_url, extract, normalize, url_candidates
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -167,12 +167,22 @@ def run_import(import_id, job_id):
     return {"import_id": import_id}
 
 
+def _handle_source_import(job):
+    return "completed", "", run_import(job["payload"]["import_id"], job["id"])
+
+
+def register_jobs():
+    from ..jobs.service import register
+
+    register("source_import", _handle_source_import)
+
+
 def correct_row(import_id: str, ordinal: int, payload: CorrectSource):
     row = payload.model_dump()
     try:
         if any("\x00" in value for value in row.values()):
             raise ValueError
-        from .discovery import normalized_url
+        from ..collection.search import normalized_url
         row["url"] = normalized_url(row["url"], strip_tracking=False)
         # A space-separated list is rejected by normalized_url; reject embedded additional URL tokens too.
         if len(url_candidates(row["url"])) != 1:

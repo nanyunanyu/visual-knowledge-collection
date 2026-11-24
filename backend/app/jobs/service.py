@@ -10,59 +10,43 @@ from sqlalchemy import delete, func, select, update
 
 from . import repository
 from .models import Job, Outbox
-from .. import db
 
 logger = logging.getLogger(__name__)
+_handlers = {}
+_handlers_ready = False
+
+
+def register(kind, handler):
+    _handlers[kind] = handler
+
+
+def _ensure_handlers():
+    global _handlers_ready
+    if _handlers_ready:
+        return
+    from ..batches.service import register_jobs as register_batches
+    from ..collection.manual import register_jobs as register_manual
+    from ..collection.runs import register_jobs as register_gallery
+    from ..sources.source_imports import register_jobs as register_imports
+    from ..vision.service import register_jobs as register_vision
+
+    register_batches()
+    register_manual()
+    register_gallery()
+    register_vision()
+    register_imports()
+    _handlers_ready = True
 
 
 def _dispatch(job):
-    from .. import batches, discovery, source_imports, vision
-
-    job_id, kind, batch_id = job["id"], job["kind"], job["batch_id"]
-    if kind == "source_import":
-        return source_imports.run_import(job["payload"]["import_id"], job_id)
-    if kind.startswith("gallery_"):
-        discovery.work_once(Event(), batch_id=batch_id)
-    elif kind == "manual_dispatch":
-        batches._dispatch_batch(batch_id)
-    elif kind == "manual_source":
-        batches._source_task(batch_id, job["source_id"])
-    elif kind in {"vision_single", "vision_auto"}:
-        mode = "single" if kind == "vision_single" else "inline"
-        return vision._process_vision(job["record_id"], vision.model_settings(), mode=mode)
-    elif kind == "vision_review":
-        vision._run_review_vision(job_id, job["payload"]["record_ids"], vision.model_settings())
-    elif kind in {"vision_retry", "vision_recheck"}:
-        vision._run_batch_vision_retry(batch_id, job["payload"]["record_ids"], vision.model_settings(),
-                                       kind.removeprefix("vision_"))
-    else:
+    _ensure_handlers()
+    kind = job["kind"]
+    handler = _handlers.get(kind)
+    if handler is None and kind.startswith("gallery_"):
+        handler = _handlers.get("gallery")
+    if handler is None:
         raise ValueError(f"Unknown job type: {kind}")
-    return None
-
-
-def _outcome(job):
-    if job["kind"] == "source_import":
-        return "completed", ""
-    with db.connect() as connection:
-        kind = job["kind"]
-        if kind == "vision_review":
-            state = connection.execute("SELECT status,error FROM review_vision_job WHERE id=?", (job["id"],)).fetchone()
-        elif kind in {"vision_retry", "vision_recheck"}:
-            state = connection.execute("SELECT status,error FROM batch_vision_jobs WHERE batch_id=?", (job["batch_id"],)).fetchone()
-        elif kind in {"vision_single", "vision_auto"}:
-            return "completed", ""
-        elif kind == "manual_source":
-            state = connection.execute("SELECT status,error FROM batch_sources WHERE batch_id=? AND source_id=?",
-                                       (job["batch_id"], job["source_id"])).fetchone()
-        elif kind.startswith("gallery_"):
-            state = connection.execute("SELECT state,detail FROM gallery_jobs WHERE batch_id=?", (job["batch_id"],)).fetchone()
-        else:
-            state = connection.execute("SELECT status,'' FROM batches WHERE id=?", (job["batch_id"],)).fetchone()
-        if not state or state[0] == "cancelled":
-            return "cancelled", ""
-        if state[0] == "failed":
-            return "failed", state[1]
-        return "completed", ""
+    return handler(job)
 
 
 def _keep_lease(stop, job):
@@ -85,15 +69,12 @@ def execute(job_id, *, heartbeat=True):
         thread.start()
     token = repository.current_attempt.set((job_id, job["attempt"]))
     try:
-        result = _dispatch(job)
-        status, error = _outcome(job)
-        if job["kind"] in {"vision_single", "vision_auto"}:
-            repository.progress(1)
+        status, error, result = _dispatch(job)
         repository.finish(job, status=status, result=result, error=error)
     except repository.LeaseLost:
         logger.info("Lease ended for job %s", job_id)
     except Exception as exc:
-        from ..settings import _redact_secrets
+        from ..config import _redact_secrets
 
         code = getattr(exc, "status_code", 503)
         message = _redact_secrets(str(exc.detail))[:1000] if hasattr(exc, "detail") else "后台任务中断，可手动重试"
@@ -202,12 +183,12 @@ def _recover_expired():
 
 
 def maintain(publish):
-    from .. import discovery
+    from ..collection import runs
     from ..infrastructure.database import engine
 
     _recover_expired()
     for _ in range(25):
-        if not discovery.enqueue_due(datetime.now(timezone.utc)):
+        if not runs.enqueue_due(datetime.now(timezone.utc)):
             break
     # Reserve a delivery window. The relay retries queued jobs if publish fails or Redis loses a message.
     with engine().begin() as connection:

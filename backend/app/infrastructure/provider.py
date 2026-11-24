@@ -10,11 +10,11 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 import certifi
 from PIL import Image
-from .errors import BusinessError
+from ..errors import BusinessError
 from pydantic import BaseModel, Field
-from . import constants
-from . import settings as config_store
-from .jobs.repository import before_external_call
+from .. import constants
+from .. import config as config_store
+from ..jobs.repository import before_external_call
 
 def _verified_tls_context() -> ssl.SSLContext:
     context = ssl.create_default_context()
@@ -213,7 +213,7 @@ def test_model_config(kind: str, payload: ProviderTestInput):
     Image.new("RGB", (64, 64), "white").save(image, format="PNG")
     encoded = base64.b64encode(image.getvalue()).decode("ascii")
     result = _provider_request(base + "/chat/completions", key, "视觉模型连接检查", {
-        "model": model, "messages": [{"role": "user", "content": [
+        "model": model, "stream": True, "messages": [{"role": "user", "content": [
             {"type": "text", "text": "Name the color in one word."},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
         ]}],

@@ -3,7 +3,10 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { DataAnalysis, Picture, CircleCheck, Files, Setting, Connection, Moon, Sunny, Link } from "@element-plus/icons-vue";
 const route = useRoute();
-const pageClass = computed(() => { const key = route.path.replace(/^\//, "").replace(/\//g, "-") || "home"; return `page-${key}`; });
+const pageClass = computed(() => {
+  const key = route.path.replace(/^\//, "").replace(/\//g, "-") || "home";
+  return `page-${key}${/^\/(records|quality)\//.test(route.path) ? " page-record-detail" : ""}`;
+});
 const theme = ref<"light" | "dark">("light");
 try { if (localStorage.getItem("visual-factory-theme") === "dark") theme.value = "dark"; } catch {}
 watch(theme, (value) => { document.documentElement.classList.toggle("dark", value === "dark"); try { localStorage.setItem("visual-factory-theme", value); } catch {} }, { immediate: true });

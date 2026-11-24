@@ -8,12 +8,14 @@ import time
 from typing import Literal
 from uuid import uuid4
 from PIL import Image
-from .errors import BusinessError
-from . import constants, fetch, provider, records, workers
-from . import db as storage
-from . import settings as config_store
-from .jobs import repository as jobs
-from .repositories import vision as vision_store
+from ..errors import BusinessError
+from .. import constants, workers
+from ..infrastructure import fetch, provider
+from ..records import service as records
+from .. import db as storage
+from .. import config as config_store
+from ..jobs import repository as jobs
+from ..repositories import vision as vision_store
 
 class _DraftProblem(Exception):
     def __init__(self, reason: str, han: int, draft: dict | None):
@@ -328,7 +330,7 @@ def generate_record(record_id: str):
     with storage.connect() as db:
         records.get_record(db, record_id)
     job_id = submit_single_vision(record_id)
-    from .jobs.service import wait_for_job
+    from ..jobs.service import wait_for_job
 
     return wait_for_job(job_id)
 
@@ -497,3 +499,43 @@ def _start_batch_vision(batch_id: str, kind: Literal["retry", "recheck"]):
         workers.submit(db, f"vision_{kind}", scope=f"vision-batch:{batch_id}", batch_id=batch_id,
                        total=len(ids), payload={"record_ids": ids})
     return {"status": "running", "total": len(ids)}
+
+
+def _job_terminal(state):
+    if not state or state[0] == "cancelled":
+        return "cancelled", "", None
+    if state[0] == "failed":
+        return "failed", state[1], None
+    return "completed", "", None
+
+
+def _handle_vision_item(job):
+    mode = "single" if job["kind"] == "vision_single" else "inline"
+    result = _process_vision(job["record_id"], model_settings(), mode=mode)
+    jobs.progress(1)
+    return "completed", "", result
+
+
+def _handle_vision_review(job):
+    _run_review_vision(job["id"], job["payload"]["record_ids"], model_settings())
+    with storage.connect() as connection:
+        state = connection.execute("SELECT status,error FROM review_vision_job WHERE id=?", (job["id"],)).fetchone()
+    return _job_terminal(state)
+
+
+def _handle_vision_batch(job):
+    _run_batch_vision_retry(job["batch_id"], job["payload"]["record_ids"], model_settings(),
+                            job["kind"].removeprefix("vision_"))
+    with storage.connect() as connection:
+        state = connection.execute("SELECT status,error FROM batch_vision_jobs WHERE batch_id=?", (job["batch_id"],)).fetchone()
+    return _job_terminal(state)
+
+
+def register_jobs():
+    from ..jobs.service import register
+
+    register("vision_single", _handle_vision_item)
+    register("vision_auto", _handle_vision_item)
+    register("vision_review", _handle_vision_review)
+    register("vision_retry", _handle_vision_batch)
+    register("vision_recheck", _handle_vision_batch)

@@ -6,7 +6,8 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from app import agent, fetch, vision
+from app.infrastructure import agent, fetch
+from app.vision import service as vision
 from app.jobs.celery_app import celery
 from app.jobs.repository import before_external_call
 
@@ -37,7 +38,8 @@ def fake_vision(_context, stage, _settings, _usage, **_kwargs):
     before_external_call()
     if stage == "recognition":
         return {"subject": "数学", "image_type": "示意图", "reason": "acceptance", "relevance": "related"}
-    time.sleep(0.8)
+    # Hold each slot long enough that four concurrent vision jobs stay visible to the acceptance check.
+    time.sleep(3)
     return {"discipline": "数学与自然科学", "subfield": "数学", "image_type": "示意图",
             "knowledge_point": "acceptance", "description": "offline"}
 
