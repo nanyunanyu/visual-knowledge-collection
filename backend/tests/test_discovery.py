@@ -40,7 +40,7 @@ def gallery(isolated_collector_db, monkeypatch):
         items = "".join(f'<img src="/assets/{number}.png">' for number in item_numbers)
         pages[url] = (f'<link rel="license" href="{LICENSE}">{extra}{items}'.encode(), "text/html", url)
 
-    def fetch(url, hosts, limit, *, policy, public_only, before_redirect=None):
+    def fetch(url, hosts, limit, *, policy, public_only, before_redirect=None, verify_tls=True):
         requests.append(url)
         assert policy == "strict" and public_only
         assert urlsplit(url).hostname in hosts
@@ -111,6 +111,25 @@ def _drain_generated_jobs(batch_id):
     queued = repository.list_jobs(limit=100, offset=0, batch_id=batch_id, kind="vision_auto", status="queued")["items"]
     for job in queued:
         service.execute(job["id"], heartbeat=False)
+
+
+def test_discovery_skips_tls_verification_only_for_entry_check(gallery, monkeypatch):
+    add_page, _, _, _, _, _ = gallery
+    add_page(COLLECTION, [1])
+    serve = backend.fetch._bounded_fetch
+    requests = []
+
+    def fetch(url, *args, verify_tls=True, **kwargs):
+        requests.append((url, verify_tls))
+        return serve(url, *args, **kwargs)
+
+    monkeypatch.setattr(backend.fetch, "_bounded_fetch", fetch)
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    assert _detail(batch_id)["status"] == "completed"
+    assert requests[0] == (COLLECTION, False)
+    assert ("https://gallery.example/assets/1.png", True) in requests
+    assert all(verify for _, verify in requests[1:])
 
 
 def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, monkeypatch):
@@ -361,7 +380,7 @@ def test_public_fetch_ignores_robots_and_stays_fail_closed_for_scope(gallery, mo
         session.fetch("https://gallery.example/photo.png", {"elsewhere.example"})
     assert not requests
 
-    def disallow(url, hosts, limit, *, policy, public_only, before_redirect=None):
+    def disallow(url, hosts, limit, *, policy, public_only, before_redirect=None, verify_tls=True):
         requests.append(url)
         return b"User-agent: *\nDisallow: /private/", "text/plain", url
 

@@ -132,12 +132,18 @@ def _source_opener(redirect_handler, context, addresses: tuple[str, ...] = ()):
 
 def _bounded_fetch(url: str, hosts: set[str], limit: int = 3_000_000, extra_hosts: set[str] | None = None,
                    credentials: dict[str, Any] | None = None, policy: str | None = None, *,
-                   public_only: bool = False, before_redirect=None) -> tuple[bytes, str, str]:
+                   public_only: bool = False, before_redirect=None, verify_tls: bool = True) -> tuple[bytes, str, str]:
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
 
-    context = provider._verified_tls_context()
+    # Never send source credentials over an unauthenticated TLS connection.
+    if verify_tls or credentials:
+        context = provider._verified_tls_context()
+    else:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
     via_proxy = _uses_system_proxy()
     ordinary_opener = _source_opener(NoRedirect(), context)
     policy = policy or config_store._collector_policy()

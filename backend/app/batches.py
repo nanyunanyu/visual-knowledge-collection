@@ -129,7 +129,8 @@ def _source_task(batch_id: str, source_id: str):
             detail = f"获取方式提示：{acquisition}；按开放策略继续尝试采集。" + detail
         config_store._event(batch_id, source_id, "validation", "running", detail)
         page, content_type, final_url = _fetch_with_retry(
-            lambda: fetch._bounded_fetch(url, {host}, extra_hosts=extra_hosts, credentials=credentials, policy=policy))
+            lambda: fetch._bounded_fetch(url, {host}, extra_hosts=extra_hosts, credentials=credentials,
+                                         policy=policy, verify_tls=False))
         media_scope = {host} | extra_hosts
         summary = "入口页面已有 JPEG/PNG，直接采集"
 

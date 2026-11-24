@@ -366,16 +366,17 @@ def _scope(url: str) -> set[str]:
 
 
 class PublicSession:
-    def __init__(self, batch_id: str, stop: Event):
+    def __init__(self, batch_id: str, stop: Event, *, verify_entry_tls: bool = True):
         self.batch_id = batch_id
         self.stop = stop
+        self.verify_entry_tls = verify_entry_tls
         self.last_request = 0.0
         self.dynamic_images: dict[str, list[str]] = {}
 
     def check_running(self):
         _check_running(self.batch_id, self.stop)
 
-    def fetch(self, url: str, scope: set[str], limit: int = 3_000_000):
+    def fetch(self, url: str, scope: set[str], limit: int = 3_000_000, *, verify_tls: bool = True):
         if _host(url) not in scope:
             raise ValueError("网址超出图库适配器允许范围")
         for attempt in range(3):
@@ -385,7 +386,7 @@ class PublicSession:
             self.check_running()
             self.last_request = time.monotonic()
             try:
-                return fetch._bounded_fetch(url, scope, limit, policy="strict", public_only=True)
+                return fetch._bounded_fetch(url, scope, limit, policy="strict", public_only=True, verify_tls=verify_tls)
             except OSError as exc:
                 if attempt == 2 or not fetch.is_transient_error(exc):
                     raise
@@ -497,7 +498,7 @@ class Probe:
 
 
 def _probe(session: PublicSession, url: str) -> Probe:
-    blob, mime, final = session.fetch(url, _scope(url))
+    blob, mime, final = session.fetch(url, _scope(url), verify_tls=session.verify_entry_tls)
     if mime in HTML_TYPES:
         links = _html(blob)
         canonical = _linked_url(final, links.canonical)
@@ -1154,7 +1155,7 @@ def _source_failure(batch_id: str, source_id: str, exc: Exception, validate: boo
 
 def _run_source(batch_id: str, source_id: str, kind: str, stop: Event) -> bool:
     validate = kind != "incremental"
-    session = PublicSession(batch_id, stop)
+    session = PublicSession(batch_id, stop, verify_entry_tls=kind != "discovery")
     try:
         session.check_running()
         with storage.connect() as db:

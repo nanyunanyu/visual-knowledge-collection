@@ -406,6 +406,38 @@ def test_source_fetch_falls_back_to_bundled_ca_and_keeps_tls_verification(monkey
     assert empty_context.verify_mode == ssl.CERT_REQUIRED and empty_context.check_hostname
 
 
+@pytest.mark.parametrize("credentials", [None, {"headers": {"Authorization": "Bearer test-key"}, "cookies": "session=test"}])
+def test_source_entry_fetch_skips_tls_verification_only_without_credentials(monkeypatch, credentials):
+    url = "https://source.example/"
+    final_url = url + "gallery"
+    requests = []
+    monkeypatch.setattr(backend.fetch, "getproxies", lambda: {"https": "http://127.0.0.1:7890"})
+
+    def open_request(self, request, timeout):
+        handler = next(handler for handler in self.handlers if isinstance(handler, backend.fetch.HTTPSHandler))
+        context = handler._context
+        if credentials:
+            assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+            assert request.get_header("Authorization") == "Bearer test-key"
+            assert request.get_header("Cookie") == "session=test"
+        else:
+            assert context.verify_mode == ssl.CERT_NONE and not context.check_hostname
+            assert request.get_header("Authorization") is None
+            assert request.get_header("Cookie") is None
+        requests.append(request.full_url)
+        if request.full_url == url:
+            raise HTTPError(url, 302, "Found", {"Location": "/gallery"}, None)
+        response = io.BytesIO(b"entry")
+        response.geturl = lambda: request.full_url
+        response.headers = Message()
+        return response
+
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", open_request)
+    assert backend.fetch._bounded_fetch(url, {"source.example"}, credentials=credentials,
+                                        policy="open", verify_tls=False) == (b"entry", "text/plain", final_url)
+    assert requests == [url, final_url]
+
+
 def test_source_fetch_does_not_follow_cross_domain_redirect(monkeypatch):
     url = "https://source.example/"
     requests = []
@@ -417,7 +449,7 @@ def test_source_fetch_does_not_follow_cross_domain_redirect(monkeypatch):
 
     monkeypatch.setattr("urllib.request.OpenerDirector.open", redirect)
     with pytest.raises(ValueError, match="来源域名之外"):
-        backend.fetch._bounded_fetch(url, {"source.example"}, policy="open")
+        backend.fetch._bounded_fetch(url, {"source.example"}, policy="open", verify_tls=False)
     assert requests == [url]
 
 
@@ -588,7 +620,7 @@ def _prepare_collect_source(source_id: str, url: str = "https://open.example", a
 
 
 def _fake_fetch(image_blob: bytes):
-    def fetch(url, hosts, limit=3_000_000, extra_hosts=None, credentials=None, policy=None):
+    def fetch(url, hosts, limit=3_000_000, extra_hosts=None, credentials=None, policy=None, *, verify_tls=True):
         if url.lower().endswith((".png", ".jpg", ".jpeg")):
             return image_blob, "image/png", url
         return b'<html><body><img src="/photo.png" srcset="/photo2.png 2x"></body></html>', "text/html", url
@@ -1125,6 +1157,26 @@ def test_open_policy_attempts_authorization_flagged_source(collector_vision):
     assert any("获取方式提示" in detail for detail in events)
     assert not any("待人工接入" in detail for detail in events)
     assert records >= 1
+
+
+def test_manual_collection_skips_tls_verification_only_for_entry_check(isolated_collector_db, collector_vision, monkeypatch):
+    source_id = "manual-entry-tls"
+    url = "https://open.example/"
+    batch_id = _prepare_collect_source(source_id, url=url, acquisition="")
+    serve = _fake_fetch(_png_bytes())
+    requests = []
+
+    def fetch(target, *args, verify_tls=True, **kwargs):
+        requests.append((target, verify_tls))
+        return serve(target, *args, **kwargs)
+
+    monkeypatch.setattr(backend.fetch, "_bounded_fetch", fetch)
+    monkeypatch.setattr(backend.batches.time, "sleep", lambda *_: None)
+    backend.batches._source_task(batch_id, source_id)
+    task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
+    assert task["status"] == "succeeded", task["error"]
+    assert requests[0] == (url, False)
+    assert len(requests) > 1 and all(verify for _, verify in requests[1:])
 
 
 def test_strict_policy_keeps_authorization_gate():
