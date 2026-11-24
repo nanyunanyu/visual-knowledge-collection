@@ -20,6 +20,7 @@ const discoveryConfig = ref<Data | null>(null);
 const discipline = ref("");
 const topic = ref("");
 const targetSources = ref<number>(3);
+const targetImages = ref<number>(0);
 const batchKind: Record<string, string> = { discovery: "自主探索", incremental: "增量采集", revalidate: "重新验证" };
 const candidateLabels: Record<string, string> = { duplicate: "跳过", testing: "验证中", collecting: "采集中", succeeded: "已采集", no_images: "无新增图片", failed: "未通过", cancelled: "已取消" };
 const selectedIds = computed(() => new Set(selected.value));
@@ -34,6 +35,7 @@ async function openCreate() {
   open.value = true;
   discoveryConfig.value = null;
   targetSources.value = 3;
+  targetImages.value = 0;
   try {
     discoveryConfig.value = await api("/config/discovery");
   } catch (e) {
@@ -46,7 +48,7 @@ async function createDiscovery() {
   try {
     const result = await api<{ id: string }>("/batches/discovery", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: batchName.value, discipline: discipline.value, topic: topic.value, target_sources: targetSources.value }),
+      body: JSON.stringify({ name: batchName.value, discipline: discipline.value, topic: topic.value, target_sources: targetSources.value, target_images: targetImages.value || 0 }),
     });
     open.value = false;
     batchName.value = "";
@@ -60,7 +62,7 @@ async function createDiscovery() {
     busy.value = false;
   }
 }
-async function create(){if(sourcesLoading.value||!selected.value.length||busy.value)return;busy.value=true;try{await api("/batches/from-sources",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:batchName.value,source_ids:selected.value})});open.value=false;selected.value=[];batchName.value="";ElMessage.success("采集批次已启动");await load();}catch(e){ElMessage.error((e as Error).message);}finally{busy.value=false;}}
+async function create(){if(sourcesLoading.value||!selected.value.length||busy.value)return;busy.value=true;try{await api("/batches/from-sources",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:batchName.value,source_ids:selected.value,target_images:targetImages.value||0})});open.value=false;selected.value=[];batchName.value="";ElMessage.success("采集批次已启动");await load();}catch(e){ElMessage.error((e as Error).message);}finally{busy.value=false;}}
 async function show(row:Data){stopPolling();taskPage.value=1;candidatePage.value=1;detail.value=row;vision.value=null;events.value=[];detailError.value="";detailOpen.value=true;await refreshDetail();if(detailOpen.value && detail.value?.id === row.id)timer.value=window.setInterval(refreshDetail,2500);}
 async function refreshDetail(){
   if (!detail.value || !detailOpen.value) return;
@@ -69,11 +71,11 @@ async function refreshDetail(){
   const params = new URLSearchParams({ source_offset: String((taskPage.value - 1) * detailPageSize),
     candidate_offset: String((candidatePage.value - 1) * detailPageSize) });
   try {
-    const result = await api<{ status: string; events: Data[]; sources: Data[]; source_total: number; discovery: Data | null; vision: VisionSummary }>(`/batches/${id}/sources?${params}`);
+    const result = await api<{ status: string; events: Data[]; sources: Data[]; source_total: number; discovery: Data | null; vision: VisionSummary; target_images: number; collected_images: number }>(`/batches/${id}/sources?${params}`);
     if (request !== detailRequest || !detailOpen.value || detail.value?.id !== id) return;
     events.value = result.events;
     vision.value = result.vision;
-    detail.value = { ...detail.value, status: result.status, source_tasks: result.sources, source_total: result.source_total, discovery: result.discovery };
+    detail.value = { ...detail.value, status: result.status, source_tasks: result.sources, source_total: result.source_total, discovery: result.discovery, target_images: result.target_images, collected_images: result.collected_images };
     detailError.value = "";
     const row = rows.value.find(row => row.id === id);
     if (row) row.status = result.status;
@@ -190,15 +192,19 @@ onMounted(async () => {
 onUnmounted(stopPolling);
 </script>
 <template><div class="page-heading"><div><h1>批次管理</h1><p>探索新图库，跟踪试采、适配器验证和增量采集进度。</p></div><div><input ref="zipInput" type="file" accept=".zip,application/zip" hidden @change="importZip"/><el-button :loading="importing" @click="chooseZip">导入已有数据 ZIP</el-button><el-button @click="load">刷新</el-button><el-button type="primary" @click="openCreate">＋ 新建采集批次</el-button></div></div>
-<section class="panel"><el-table v-loading="loading" :data="rows"><el-table-column label="批次名称" min-width="200" show-overflow-tooltip><template #default="{row}"><button type="button" class="batch-name" @click="show(row)">{{ row.name }}</button></template></el-table-column><el-table-column prop="source_name" label="学科或来源" min-width="240" show-overflow-tooltip/><el-table-column label="方式" width="110"><template #default="{row}">{{ batchKind[row.kind] || (row.status === 'imported' ? '导入' : '手选来源') }}</template></el-table-column><el-table-column prop="total" label="记录数" width="90"/><el-table-column label="状态" width="150"><template #default="{row}"><el-tag :type="statusType[row.status]||'info'">{{statusText[row.status]||row.status}}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="180"><template #default="{row}">{{date(row.created_at)}}</template></el-table-column><el-table-column label="操作" width="88" fixed="right"><template #default="{row}"><el-dropdown trigger="click" @command="(command) => batchAction(command, row)"><el-button link type="primary">操作</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-if="['queued','running'].includes(row.status)" command="cancel">取消</el-dropdown-item><el-dropdown-item v-if="row.status==='cancelled'" command="resume">恢复</el-dropdown-item><el-dropdown-item command="records">审核记录</el-dropdown-item><el-dropdown-item command="export">导出</el-dropdown-item><el-dropdown-item command="delete" divided>删除</el-dropdown-item></el-dropdown-menu></template></el-dropdown></template></el-table-column></el-table><el-empty v-if="!loading&&!rows.length" description="创建批次后可在此查看探索和采集进度"/></section>
+<section class="panel"><el-table v-loading="loading" :data="rows"><el-table-column label="批次名称" min-width="200" show-overflow-tooltip><template #default="{row}"><button type="button" class="batch-name" @click="show(row)">{{ row.name }}</button></template></el-table-column><el-table-column prop="source_name" label="学科或来源" min-width="240" show-overflow-tooltip/><el-table-column label="方式" width="110"><template #default="{row}">{{ batchKind[row.kind] || (row.status === 'imported' ? '导入' : '手选来源') }}</template></el-table-column><el-table-column label="图片目标" width="110"><template #default="{row}">{{ row.target_images ? `${row.total}/${row.target_images}` : "不限" }}</template></el-table-column><el-table-column label="状态" width="150"><template #default="{row}"><el-tag :type="statusType[row.status]||'info'">{{statusText[row.status]||row.status}}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="180"><template #default="{row}">{{date(row.created_at)}}</template></el-table-column><el-table-column label="操作" width="88" fixed="right"><template #default="{row}"><el-dropdown trigger="click" @command="(command) => batchAction(command, row)"><el-button link type="primary">操作</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-if="['queued','running'].includes(row.status)" command="cancel">取消</el-dropdown-item><el-dropdown-item v-if="row.status==='cancelled'" command="resume">恢复</el-dropdown-item><el-dropdown-item command="records">审核记录</el-dropdown-item><el-dropdown-item command="export">导出</el-dropdown-item><el-dropdown-item command="delete" divided>删除</el-dropdown-item></el-dropdown-menu></template></el-dropdown></template></el-table-column></el-table><el-empty v-if="!loading&&!rows.length" description="创建批次后可在此查看探索和采集进度"/></section>
 <el-dialog v-model="open" title="新建采集批次" width="min(680px, calc(100vw - 32px))" align-center class="workspace-dialog">
   <el-radio-group v-model="createMode" class="create-mode" @change="createMode === 'manual' && loadSources()">
     <el-radio-button value="discovery">自主探索</el-radio-button>
     <el-radio-button value="manual">手选来源</el-radio-button>
   </el-radio-group>
-  <p class="muted">找到来源后直接采集。连续 5 张与学科主题无关就停止该来源。搜索和视觉处理可能产生模型费用。</p>
+  <p class="muted">找到来源后直接采集。入口上的栏目和下一页会一直跟到没有新页面，或达到图片目标。搜索和视觉处理可能产生模型费用。</p>
   <el-form label-position="top">
     <el-form-item label="批次名称"><el-input v-model="batchName" placeholder="可留空自动生成"/></el-form-item>
+    <el-form-item label="目标图片数">
+      <el-input-number v-model="targetImages" :min="0" :precision="0" :step="10" />
+      <p class="muted target-help">合格入库的图片达到这个数量后停止本批次。填 0 表示不限制。</p>
+    </el-form-item>
     <template v-if="createMode === 'discovery'">
       <el-form-item label="目标学科">
         <el-select v-model="discipline" filterable clearable placeholder="默认优先补齐重点学科" style="width:100%">
@@ -249,6 +255,7 @@ onUnmounted(stopPolling);
 <el-dialog v-model="detailOpen" title="批次运行详情" width="min(1080px, calc(100vw - 32px))" align-center class="workspace-dialog" @close="stopPolling">
   <template v-if="detail">
     <h3>{{detail.name}}</h3>
+    <p v-if="detail.target_images" class="muted">合格图片 {{ detail.collected_images || 0 }} / {{ detail.target_images }}</p>
     <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
     <el-alert v-if="detail.discovery?.detail" :title="detail.discovery.detail"
       :type="detail.discovery.accepted_sources >= detail.discovery.target_sources && detail.status === 'completed' ? 'success' : 'warning'" :closable="false" />

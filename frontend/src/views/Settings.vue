@@ -14,7 +14,7 @@ const fetched = ref<Record<Kind, boolean>>({agent: false, vision: false});
 const pending = ref<Record<Kind, Action | null>>({agent: null, vision: null});
 const busy = computed(() => !!(pending.value.agent || pending.value.vision));
 const collector = ref<CollectorConfig>({
-  policy: "open", allow_private_hosts: false, max_pages: 3,
+  policy: "open", allow_private_hosts: false,
   max_image_mib: 20, resolution_mode: "any",
   custom_long_edge: 1280, custom_short_edge: 720,
 });
@@ -133,7 +133,7 @@ async function saveCollector() {
     && fields.custom_long_edge >= fields.custom_short_edge;
   const payload = fields.resolution_mode === "custom" || validEdges
     ? fields : {...fields, custom_long_edge: 1280, custom_short_edge: 720};
-  if (![payload.max_pages, payload.max_image_mib, payload.custom_long_edge, payload.custom_short_edge].every(Number.isInteger)) {
+  if (![payload.max_image_mib, payload.custom_long_edge, payload.custom_short_edge].every(Number.isInteger)) {
     ElMessage.error("请填写采集策略中的数值项");
     return;
   }
@@ -204,7 +204,6 @@ onMounted(load);
     <el-form label-position="top" :disabled="loading || collectorSaving" @submit.prevent><el-form-item label="授权判断模式"><el-select v-model="collector.policy" style="width:100%"><el-option label="开放尝试：任意来源都进入采集，失败只记真实硬原因" value="open"/><el-option label="严格拦截：保留旧的申请/采购/授权关键词拦截" value="strict"/></el-select><div class="field-help">导出闸门不受此开关影响：未核验许可的记录始终不能进入正式 CSV。</div></el-form-item>
     <div class="collector-grid">
       <el-form-item label="单张图片下载上限 (MiB)"><el-input-number v-model="collector.max_image_mib" :min="1" :max="100" :precision="0" controls-position="right" /></el-form-item>
-      <el-form-item label="JSON 列表适配最多翻页数"><el-input-number v-model="collector.max_pages" :min="1" :max="10" :precision="0" controls-position="right" /></el-form-item>
     </div>
     <el-form-item label="原图最低分辨率">
       <el-select v-model="collector.resolution_mode" class="resolution-select">

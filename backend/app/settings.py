@@ -1,0 +1,234 @@
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Literal
+from urllib.parse import urlparse
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+from . import constants
+from . import db as storage
+router = APIRouter()
+
+def _settings_cipher(create: bool = False):
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError as exc:
+        raise HTTPException(503, "缺少密钥加密依赖，请重新安装 backend 依赖") from exc
+    path = storage.DATA_DIR / ".secrets" / "provider.key"
+    if create and not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        key = Fernet.generate_key()
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(key)
+    try:
+        return Fernet(path.read_bytes())
+    except OSError as exc:
+        raise HTTPException(503, "本地密钥文件不可用") from exc
+
+def _stored_setting(key: str, default: str = "") -> str:
+    with storage.connect() as db:
+        row = db.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+def _redact_secrets(value: str) -> str:
+    secrets = [os.getenv("AGENT_API_KEY", ""), os.getenv("VISION_API_KEY", "")]
+    for kind in ("agent", "vision"):
+        try:
+            secret = _profile(kind)["api_key"]
+            if secret: secrets.append(secret)
+        except Exception:
+            pass
+    for secret in sorted(set(filter(None, secrets)), key=len, reverse=True):
+        value = value.replace(secret, "[REDACTED]")
+    return value
+
+COLLECTOR_POLICIES = {"open", "strict"}
+
+def _collector_policy() -> str:
+    """open: 任意来源都尝试采集，许可判断后移到导出闸门；strict: 保留旧的关键词拦截。"""
+    value = _stored_setting("collector.policy", "open").strip().lower()
+    return value if value in COLLECTOR_POLICIES else "open"
+
+def _collector_options() -> dict[str, Any]:
+    with storage.connect() as db:
+        settings = {key.removeprefix("collector."): value for key, value in db.execute(
+            "SELECT key,value FROM app_settings WHERE key LIKE 'collector.%'"
+        )}
+
+    def number(key: str, default: int, maximum: int) -> int:
+        try:
+            return min(max(int(settings.get(key, default)), 1), maximum)
+        except ValueError:
+            return default
+
+    policy = settings.get("policy", "open").strip().lower()
+    mode = settings.get("resolution_mode", "any")
+    if mode not in {"any", "custom", *constants.RESOLUTION_PRESETS}:
+        mode = "any"
+    long_edge = number("custom_long_edge", 1280, constants.MAX_RESOLUTION_EDGE)
+    short_edge = min(number("custom_short_edge", 720, constants.MAX_RESOLUTION_EDGE), long_edge)
+    return {
+        "policy": policy if policy in COLLECTOR_POLICIES else "open",
+        "allow_private_hosts": settings.get("allow_private_hosts", "0").strip().lower() in {"1", "true", "yes", "on"},
+        "max_image_mib": number("max_image_mib", constants.DEFAULT_IMAGE_DOWNLOAD_MIB, constants.MAX_IMAGE_DOWNLOAD_MIB),
+        "resolution_mode": mode,
+        "custom_long_edge": long_edge,
+        "custom_short_edge": short_edge,
+    }
+
+def _source_credentials(source_id: str) -> dict[str, Any]:
+    token = _stored_setting(f"collector.creds.{source_id}")
+    if not token:
+        return {}
+    try:
+        value = json.loads(_settings_cipher().decrypt(token.encode()).decode())
+    except Exception:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+def _profile(kind: str) -> dict[str, str]:
+    defaults = {
+        "agent": {
+            "base_url": os.getenv("AGENT_API_BASE_URL", "https://api.openai.com/v1"),
+            "main_agent_model": os.getenv("AGENT_MAIN_MODEL", ""),
+            "sub_agent_model": os.getenv("AGENT_SUB_MODEL", ""),
+        },
+        "vision": {
+            "base_url": os.getenv("VISION_API_BASE_URL", "https://api.openai.com/v1"),
+            "model": os.getenv("VISION_MODEL", ""),
+        },
+    }
+    result = defaults[kind].copy()
+    for key in result:
+        result[key] = _stored_setting(f"{kind}.{key}", result[key])
+    overridden = _stored_setting(f"{kind}.key_override") == "1"
+    encrypted = _stored_setting(f"{kind}.api_key_ciphertext")
+    if encrypted:
+        try:
+            result["api_key"] = _settings_cipher().decrypt(encrypted.encode()).decode()
+        except Exception:
+            result["api_key"] = ""
+    elif not overridden:
+        result["api_key"] = os.getenv("AGENT_API_KEY" if kind == "agent" else "VISION_API_KEY", "")
+    else:
+        result["api_key"] = ""
+    return result
+
+def _public_profile(kind: str) -> dict[str, Any]:
+    value = _profile(kind)
+    model_key = "main_agent_model" if kind == "agent" else "model"
+    return {
+        "base_url": value["base_url"],
+        "main_agent_model": value.get("main_agent_model", ""),
+        "sub_agent_model": value.get("sub_agent_model", ""),
+        "model": value.get("model", ""),
+        "api_key_configured": bool(value["api_key"]),
+        "configured": bool(value["api_key"] and value.get(model_key)),
+    }
+
+def _provider_base_url(value: str) -> str:
+    base_url = value.strip().rstrip("/")
+    try:
+        url = urlparse(base_url)
+        if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None
+                or url.query or url.fragment or url.params or any(char.isspace() for char in base_url)):
+            raise ValueError
+        _ = url.port
+    except ValueError as exc:
+        raise HTTPException(422, "Base URL 必须是有效的 HTTP(S) API 地址，不能包含凭据、查询参数或片段") from exc
+    for endpoint in ("/chat/completions", "/responses", "/models"):
+        if url.path.endswith(endpoint):
+            return base_url.removesuffix(endpoint).rstrip("/")
+    return base_url
+
+def _save_profile(kind: str, payload: AgentSettingsInput | VisionSettingsInput) -> dict[str, Any]:
+    current = _profile(kind)
+    base_url = _provider_base_url(payload.base_url)
+    if current["api_key"] and not payload.api_key.strip() and not payload.clear_api_key and not _same_provider(base_url, current["base_url"]):
+        raise HTTPException(422, "更换 Base URL 时请重新输入 API Key，避免向新地址发送旧密钥")
+    pairs = {"base_url": base_url}
+    if kind == "agent":
+        pairs.update(main_agent_model=payload.main_agent_model.strip(), sub_agent_model=payload.sub_agent_model.strip())
+    else:
+        pairs["model"] = payload.model.strip()
+    with storage.connect() as db:
+        for key, value in pairs.items():
+            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"{kind}.{key}", value))
+        if payload.api_key.strip():
+            token = _settings_cipher(create=True).encrypt(payload.api_key.strip().encode()).decode()
+            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"{kind}.api_key_ciphertext", token))
+            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value='1'", (f"{kind}.key_override", "1"))
+        elif payload.clear_api_key:
+            db.execute("DELETE FROM app_settings WHERE key=?", (f"{kind}.api_key_ciphertext",))
+            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value='1'", (f"{kind}.key_override", "1"))
+        db.commit()
+    return _public_profile(kind)
+
+def _same_provider(base_url: str, saved_url: str) -> bool:
+    try:
+        return base_url == _provider_base_url(saved_url)
+    except HTTPException:
+        return False
+
+class AgentSettingsInput(BaseModel):
+    base_url: str = Field(min_length=8, max_length=2000)
+    api_key: str = Field(default="", max_length=8192)
+    clear_api_key: bool = False
+    main_agent_model: str = Field(min_length=1, max_length=200)
+    sub_agent_model: str = Field(min_length=1, max_length=200)
+
+class VisionSettingsInput(BaseModel):
+    base_url: str = Field(min_length=8, max_length=2000)
+    api_key: str = Field(default="", max_length=8192)
+    clear_api_key: bool = False
+    model: str = Field(min_length=1, max_length=200)
+
+class CollectorInput(BaseModel):
+    policy: str = Field(default="open", pattern="^(open|strict)$")
+    allow_private_hosts: bool = False
+    max_image_mib: int = Field(default=constants.DEFAULT_IMAGE_DOWNLOAD_MIB, ge=1, le=constants.MAX_IMAGE_DOWNLOAD_MIB)
+    resolution_mode: Literal["any", "720p", "1080p", "custom"] = "any"
+    custom_long_edge: int = Field(default=1280, ge=1, le=constants.MAX_RESOLUTION_EDGE)
+    custom_short_edge: int = Field(default=720, ge=1, le=constants.MAX_RESOLUTION_EDGE)
+
+@router.get("/api/config/collector")
+def get_collector_config():
+    return _collector_options()
+
+@router.post("/api/config/collector")
+def save_collector_config(payload: CollectorInput):
+    if payload.custom_short_edge > payload.custom_long_edge:
+        raise HTTPException(422, "自定义分辨率的短边不能大于长边")
+    pairs = {key: str(value) for key, value in payload.model_dump().items()}
+    pairs["allow_private_hosts"] = "1" if payload.allow_private_hosts else "0"
+    with storage.connect() as db:
+        for key, value in pairs.items():
+            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (f"collector.{key}", value))
+        db.commit()
+    return _collector_options()
+
+@router.post("/api/config/agent")
+def save_agent_config(payload: AgentSettingsInput):
+    return _save_profile("agent", payload)
+
+@router.post("/api/config/vision")
+def save_vision_config(payload: VisionSettingsInput):
+    return _save_profile("vision", payload)
+
+def _event(batch_id: str, source_id: str | None, stage: str, status: str, detail: str = "", *, source_status: str | None = None):
+    detail = _redact_secrets(detail)
+    with storage.connect() as db:
+        db.execute("INSERT INTO batch_events(batch_id,source_id,stage,status,detail,created_at) VALUES(?,?,?,?,?,?)",
+                   (batch_id, source_id, stage, status, detail[:2000], storage.now()))
+        if source_id:
+            progress = {"adapter": 5, "validation": 20, "collect": 60, "vision": 85, "complete": 100}.get(stage, 0)
+            db.execute("UPDATE batch_sources SET stage=?,status=?,error=?,progress=MAX(progress,?),updated_at=? WHERE batch_id=? AND source_id=?",
+                       (stage, source_status or status, detail[:2000] if status in {"failed", "partial", "no_images"} else "", progress, storage.now(), batch_id, source_id))
+        db.commit()

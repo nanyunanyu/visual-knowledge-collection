@@ -171,7 +171,7 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
     <template v-if="record"><div class="review-layout"><div class="review-image-wrap"><img class="review-image" :src="`/api/images/${encodeURIComponent(record.id)}`" :alt="record.file"/><div class="quality-card"><b>图片质量检查</b><el-tag :type="statusType[record.quality]">{{ statusText[record.quality] || record.quality }}</el-tag><p>{{ record.quality_note || "—" }}</p></div><div class="quality-card"><b>导出许可门槛</b><el-tag :type="record.license_verified && record.license ? 'success' : 'warning'">{{ record.license_verified && record.license ? "许可已核验" : "待补全许可" }}</el-tag><p>只有审核通过且许可已核验的记录才能导出。</p></div></div>
       <div class="review-form"><div class="section-heading"><div><h2>图文标注</h2><p>固定 7 列导出格式；文本用中文。</p></div><div class="review-heading-actions"><el-button v-if="jobRunning" type="danger" plain :loading="stopping" @click="stopVision">停止识别</el-button><el-button :icon="MagicStick" :loading="generating" :disabled="record.quality === 'reject' || ['unrelated','uncertain'].includes(record.vision_state)" @click="generate">AI 生成建议</el-button></div></div>
         <div v-if="record.vision_state && record.vision_state !== 'not_applicable'" class="vision-status" aria-live="polite">
-          <b>AI 处理：{{ visionLabels[record.vision_state as VisionState] }}</b><p v-if="record.vision_note">{{ record.vision_note }}</p>
+          <b>AI 处理：{{ visionLabels[record.vision_state as VisionState] }}</b><p v-if="record.vision_note">识别依据：{{ record.vision_note }}</p>
           <el-alert v-if="record.vision_error" :title="record.vision_error" type="error" :closable="false" />
         </div>
         <section v-if="suggestion" class="vision-preview" aria-label="AI 建议预览">

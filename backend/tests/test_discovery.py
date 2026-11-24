@@ -54,6 +54,8 @@ def gallery(isolated_collector_db, monkeypatch):
         raise AssertionError(f"Unexpected request: {url}")
 
     def run_codex(prompt, model, *, schema):
+        if schema == backend.agent.EXPLORE_SCHEMA:
+            return {"summary": "", "page_urls": [], "notes": ""}
         evidence = json.loads(prompt.split("\n")[-1])
         if "candidates" in evidence and "kind" not in evidence:
             return {"drop_fragments": [], "strip_suffixes": []}
@@ -61,14 +63,14 @@ def gallery(isolated_collector_db, monkeypatch):
         return {"kind": evidence["kind"], "entry_url": evidence["entry_url"], "media_hosts": [],
                 "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
 
-    monkeypatch.setattr(backend, "_bounded_fetch", fetch)
-    monkeypatch.setattr(backend, "_vision_call", lambda *args, **kwargs: VISION_RELATED)
-    monkeypatch.setattr(backend, "_run_codex", run_codex)
-    monkeypatch.setattr(backend, "_process_vision", lambda record_id, *_args, **_kwargs: annotation_calls.append(record_id))
+    monkeypatch.setattr(backend.fetch, "_bounded_fetch", fetch)
+    monkeypatch.setattr(backend.vision, "_vision_call", lambda *args, **kwargs: VISION_RELATED)
+    monkeypatch.setattr(backend.agent, "_run_codex", run_codex)
+    monkeypatch.setattr(backend.vision, "_process_vision", lambda record_id, *_args, **_kwargs: annotation_calls.append(record_id))
     return add_page, requests, annotation_calls, adapter_calls, pages, images
 
 
-def _start_discovery(monkeypatch, urls, *, target=1):
+def _start_discovery(monkeypatch, urls, *, target=1, target_images=0):
     candidates = [{"url": url, "origin_url": url, "name": f"集合 {i}"} for i, url in enumerate(urls)]
 
     def provider(url, key, action, body, *, timeout):
@@ -78,10 +80,10 @@ def _start_discovery(monkeypatch, urls, *, target=1):
             {"type": "message", "content": [{"type": "output_text", "text": json.dumps({"candidates": candidates})}]},
         ]}
 
-    monkeypatch.setattr(backend, "_provider_request", provider)
+    monkeypatch.setattr(backend.provider, "_provider_request", provider)
     checked = client.post("/api/config/discovery/search-check")
     assert checked.status_code == 200, checked.text
-    response = client.post("/api/batches/discovery", json={"discipline": "数学", "target_sources": target})
+    response = client.post("/api/batches/discovery", json={"discipline": "数学", "target_sources": target, "target_images": target_images})
     assert response.status_code == 202, response.text
     return response.json()["id"]
 
@@ -93,7 +95,7 @@ def _detail(batch_id):
 
 
 def test_search_requires_real_tool_and_invalidates_on_model_change(gallery, monkeypatch):
-    monkeypatch.setattr(backend, "_provider_request", lambda *args, **kwargs: {"output": [
+    monkeypatch.setattr(backend.provider, "_provider_request", lambda *args, **kwargs: {"output": [
         {"type": "message", "content": [{"type": "output_text", "annotations": [{"type": "url_citation", "url": COLLECTION}]}]},
     ]})
     assert client.post("/api/config/discovery/search-check").status_code == 502
@@ -120,7 +122,7 @@ def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, 
     sources = {source["id"]: source for source in client.get("/api/sources").json()["items"]}
     assert sources[first]["gallery"]["license_url"] == LICENSE
     assert sources[first]["gallery"]["state"] == "ready"
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM provenance WHERE verified=0").fetchone()[0] == 6
 
     requests.clear()
@@ -146,7 +148,7 @@ def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, 
     run = client.post(f"/api/sources/{first}/run", json={})
     assert discovery.work_once(Event())
     no_change = _detail(run.json()["id"])
-    assert no_change["status"] == "completed"
+    assert no_change["status"] == "no_images"
     assert no_change["sources"][0]["collected_count"] == 0
 
 
@@ -154,10 +156,10 @@ def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, 
 def test_rediscovery_retries_failed_first_collection_using_registered_source(gallery, monkeypatch, use_new_alias):
     add_page, requests, _, adapter_calls, _, _ = gallery
     add_page(COLLECTION, [1, 2])
-    monkeypatch.setattr(backend, "_vision_call", lambda *args, **kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
+    monkeypatch.setattr(backend.vision, "_vision_call", lambda *args, **kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
     first_batch = _start_discovery(monkeypatch, [COLLECTION])
     assert discovery.work_once(Event())
-    monkeypatch.setattr(backend, "_vision_call", lambda *args, **kwargs: VISION_RELATED)
+    monkeypatch.setattr(backend.vision, "_vision_call", lambda *args, **kwargs: VISION_RELATED)
     first = _detail(first_batch)
     source_id = first["sources"][0]["source_id"]
     assert first["discovery"]["candidates"][0]["state"] == "failed"
@@ -183,7 +185,7 @@ def test_rediscovery_retries_failed_first_collection_using_registered_source(gal
     assert "补做首采" in candidate["detail"]
     assert COLLECTION not in prompts[0]["exclude"]
     assert len(adapter_calls) == 0
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM gallery_sources WHERE state!='alias'").fetchone()[0] == 1
         assert [tuple(row) for row in db.execute("SELECT source_id,COUNT(*) FROM provenance GROUP BY source_id")] == [(source_id, 3)]
 
@@ -195,32 +197,23 @@ def test_rediscovery_retries_failed_first_collection_using_registered_source(gal
     assert not requests
 
 
-def test_rediscovery_continues_empty_first_scan_from_saved_page(gallery, monkeypatch):
+def test_first_scan_follows_the_next_page_of_a_known_image_set(gallery, monkeypatch):
     add_page, requests, _, adapter_calls, _, _ = gallery
     add_page(SECOND, [1, 2, 3])
     _start_discovery(monkeypatch, [SECOND])
     assert discovery.work_once(Event())
 
     next_page = COLLECTION + "?page=2"
-    _collector_config(max_pages=1)
     add_page(COLLECTION, [1, 2, 3], more=next_page)
     add_page(next_page, [4, 5])
     first_batch = _start_discovery(monkeypatch, [COLLECTION])
     assert discovery.work_once(Event())
     first = _detail(first_batch)
-    source_id = first["sources"][0]["source_id"]
     assert first["sources"][0]["duplicate_count"] == 3
-    assert first["discovery"]["accepted_sources"] == 0
-    assert first["discovery"]["candidates"][0]["state"] == "no_images"
-
-    requests.clear()
-    next_batch = _start_discovery(monkeypatch, [COLLECTION])
-    assert discovery.work_once(Event())
-    result = _detail(next_batch)
-    assert result["discovery"]["accepted_sources"] == 1
-    assert [(task["source_id"], task["collected_count"]) for task in result["sources"]] == [(source_id, 2)]
+    assert first["sources"][0]["collected_count"] == 2
+    assert first["discovery"]["accepted_sources"] == 1
+    assert next_page in requests
     assert len(adapter_calls) == 0
-    assert next_page in requests and COLLECTION not in requests
 
 
 @pytest.mark.parametrize("blocked_by", ["paused", "manual", "credentials", "active"])
@@ -231,7 +224,7 @@ def test_incomplete_registered_source_respects_automation_controls(gallery, monk
     assert discovery.work_once(Event())
     source_id = _detail(first_batch)["sources"][0]["source_id"]
     add_page(COLLECTION, [1, 2, 3])
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         if blocked_by == "paused":
             db.execute("UPDATE gallery_sources SET paused=1 WHERE source_id=?", (source_id,))
         elif blocked_by == "active":
@@ -257,23 +250,23 @@ def test_bad_samples_never_publish_adapter(gallery, monkeypatch, mode):
     elif mode == "damaged":
         images[1] = images[2] = images[3] = b"damaged"
     else:
-        monkeypatch.setattr(backend, "_vision_call", lambda *args, **kwargs: {"relevance": "unrelated", "subject": "", "reason": "无学科内容"})
+        monkeypatch.setattr(backend.vision, "_vision_call", lambda *args, **kwargs: {"relevance": "unrelated", "subject": "", "reason": "无学科内容"})
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
     assert discovery.work_once(Event())
     assert _detail(batch_id)["status"] == "completed_with_errors"
     assert not adapter_calls
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         state, detail = db.execute("SELECT state,detail FROM gallery_sources").fetchone()
         assert state == "failed"
         assert not db.execute("SELECT 1 FROM records").fetchone()
     if mode == "unrelated":
-        assert "连续 5 张" in detail
+        assert "相关性未通过 5 张" in detail
+        assert "连续 5 张" not in detail
 
 
 def test_weekly_uses_checkpoints_and_resumes_after_restart(gallery, monkeypatch):
     add_page, requests, _, _, pages, _ = gallery
     second_page = COLLECTION + "?page=2"
-    _collector_config(max_pages=1)
     add_page(COLLECTION, [1, 2, 3], more=second_page)
     add_page(second_page, [4])
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
@@ -288,11 +281,11 @@ def test_weekly_uses_checkpoints_and_resumes_after_restart(gallery, monkeypatch)
     next_batch = discovery.enqueue_due(when)
     assert next_batch and discovery.enqueue_due(when) is None
     assert discovery._take_job()["batch_id"] == next_batch
-    backend.init_db()
+    backend.db.init_db()
     requests.clear()
     assert discovery.work_once(Event())
-    assert second_page in requests and COLLECTION not in requests
-    assert _detail(next_batch)["sources"][0]["collected_count"] == 1
+    assert COLLECTION in requests and second_page in requests
+    assert _detail(next_batch)["sources"][0]["collected_count"] == 0
     assert discovery.enqueue_due(datetime.now(timezone.utc) + timedelta(days=6)) is None
 
     pages[COLLECTION] = (b"{}", "application/json", COLLECTION)
@@ -308,28 +301,28 @@ def test_source_claim_is_atomic_and_normalizes_tracking(gallery, monkeypatch):
         one = executor.submit(discovery._claim_candidate, first, COLLECTION + "?utm_source=a", COLLECTION, "First", "数学")
         two = executor.submit(discovery._claim_candidate, second, COLLECTION + "#top", COLLECTION, "Second", "数学")
     assert sum(bool(result.result()[0]) for result in (one, two)) == 1
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM gallery_sources").fetchone()[0] == 1
     assert discovery.normalized_url(COLLECTION + "?page=2&utm_source=a") == COLLECTION + "?page=2"
 
 
 def test_migration_preserves_legacy_ids_and_blocks_private_scope(isolated_collector_db, monkeypatch):
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         db.execute("DELETE FROM app_settings WHERE key='discovery.backfilled'")
         db.execute("INSERT INTO sources(id,name,url,created_at,updated_at) VALUES(?,?,?,?,?)",
-                   ("legacy", "Legacy", COLLECTION, backend.now(), backend.now()))
-        db.execute("INSERT INTO batches(id,name,created_at,status) VALUES(?,?,?,'completed')", ("prior", "Prior", backend.now()))
+                   ("legacy", "Legacy", COLLECTION, backend.db.now(), backend.db.now()))
+        db.execute("INSERT INTO batches(id,name,created_at,status) VALUES(?,?,?,'completed')", ("prior", "Prior", backend.db.now()))
         db.execute("INSERT INTO batch_sources(id,batch_id,source_id,status,updated_at) VALUES(?,?,?,'succeeded',?)",
-                   ("prior-task", "prior", "legacy", backend.now()))
-    backend.init_db()
-    backend.init_db()
+                   ("prior-task", "prior", "legacy", backend.db.now()))
+    backend.db.init_db()
+    backend.db.init_db()
     item = client.get("/api/sources").json()["items"][0]
     assert item["id"] == "legacy" and item["gallery"]["state"] == "legacy"
     assert discovery.enqueue_due(datetime.now(timezone.utc)) is None
     _collector_config(allow_private_hosts=True)
-    monkeypatch.setattr(backend.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("127.0.0.1", 443))])
+    monkeypatch.setattr(backend.fetch.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("127.0.0.1", 443))])
     with pytest.raises(ValueError, match="非公网"):
-        backend._safe_public_host(COLLECTION, {"gallery.example"}, public_only=True)
+        backend.fetch._safe_public_host(COLLECTION, {"gallery.example"}, public_only=True)
 
 
 def test_cross_entry_redirects_merge_to_one_canonical_source(gallery, monkeypatch):
@@ -344,7 +337,7 @@ def test_cross_entry_redirects_merge_to_one_canonical_source(gallery, monkeypatc
     assert len(result["sources"]) == 2
     assert result["sources"][1]["status"] == "succeeded"
     assert len(adapter_calls) == 0
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM gallery_adapters").fetchone()[0] == 1
 
 
@@ -361,36 +354,36 @@ def test_public_fetch_ignores_robots_and_stays_fail_closed_for_scope(gallery, mo
         requests.append(url)
         return b"User-agent: *\nDisallow: /private/", "text/plain", url
 
-    monkeypatch.setattr(backend, "_bounded_fetch", disallow)
+    monkeypatch.setattr(backend.fetch, "_bounded_fetch", disallow)
     blob, mime, final = session.fetch("https://gallery.example/private/photo.png", {"gallery.example"})
     assert requests == ["https://gallery.example/private/photo.png"]
     assert b"Disallow" in blob and final.endswith("/private/photo.png") and mime == "text/plain"
 
-    monkeypatch.setattr(backend.socket, "getaddrinfo", lambda *args, **kwargs: [
+    monkeypatch.setattr(backend.fetch.socket, "getaddrinfo", lambda *args, **kwargs: [
         (0, 0, 0, "", ("1.1.1.1", 443)), (0, 0, 0, "", ("127.0.0.1", 443)),
         (0, 0, 0, "", ("2001::1", 443)),
     ])
-    host, addresses = backend._source_destination("https://gallery.example/photo.png", {"gallery.example"}, public_only=True)
+    host, addresses = backend.fetch._source_destination("https://gallery.example/photo.png", {"gallery.example"}, public_only=True)
     assert host == "gallery.example" and addresses == ("1.1.1.1",)
 
 
 def test_failed_source_retries_inside_the_same_batch(gallery, monkeypatch):
     add_page, _, _, _, _, _ = gallery
     add_page(COLLECTION, [1, 2, 3, 4, 5])
-    monkeypatch.setattr(backend, "_vision_call", lambda *_args, **_kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
+    monkeypatch.setattr(backend.vision, "_vision_call", lambda *_args, **_kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
     assert discovery.work_once(Event())
     source_id = _detail(batch_id)["sources"][0]["source_id"]
-    monkeypatch.setattr(backend, "_vision_call", lambda *_args, **_kwargs: VISION_RELATED)
+    monkeypatch.setattr(backend.vision, "_vision_call", lambda *_args, **_kwargs: VISION_RELATED)
 
     def refuse_search(*_args, **_kwargs):
         raise AssertionError("重试不应重新搜索")
 
-    monkeypatch.setattr(backend, "_provider_request", refuse_search)
+    monkeypatch.setattr(backend.provider, "_provider_request", refuse_search)
     response = client.post(f"/api/batches/{batch_id}/sources/{source_id}/retry")
     assert response.status_code == 200, response.text
     assert response.json() == {"ok": True, "status": "queued"}
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
         job = db.execute("SELECT retry_only,state FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()
         assert (job["retry_only"], job["state"]) == (1, "queued")
@@ -398,9 +391,48 @@ def test_failed_source_retries_inside_the_same_batch(gallery, monkeypatch):
     task = _detail(batch_id)["sources"][0]
     assert task["status"] == "succeeded", task
     assert task["collected_count"] == 5
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
         assert db.execute("SELECT retry_only FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()[0] == 0
+
+
+def test_agent_explores_a_gallery_link_when_static_html_has_no_image(gallery, monkeypatch):
+    _add_page, requests, _annotations, _adapter_calls, pages, images = gallery
+    entry = "https://gallery.example/portal"
+    gallery_url = "https://gallery.example/gallery"
+    pages[entry] = (b'<a href="/about">\xe5\x85\xb3\xe4\xba\x8e</a><a href="/gallery">\xe5\x9b\xbe\xe5\xba\x93</a>', "text/html", entry)
+    pages[gallery_url] = (b'<img src="/assets/9.png">', "text/html", gallery_url)
+    images[9] = _png_bytes()
+
+    def codex(prompt, _model, *, schema):
+        if schema == backend.agent.RECOVER_SCHEMA:
+            return {"summary": "none", "kind": "html_images", "image_urls": [], "items_path": "",
+                    "image_field": "", "id_field": "", "next_path": "", "notes": ""}
+        assert schema == backend.agent.EXPLORE_SCHEMA
+        listed = [item["url"] for item in json.loads(prompt.split("\n")[-1])["links"]]
+        assert gallery_url in listed and "https://gallery.example/about" in listed
+        return {"summary": "图库", "page_urls": [gallery_url, "https://evil.example/nope"], "notes": ""}
+
+    monkeypatch.setattr(backend.agent, "_run_codex", codex)
+    monkeypatch.setattr(backend.parsing, "render_image_urls", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("不应改用浏览器")))
+    batch_id = _start_discovery(monkeypatch, [entry])
+    assert discovery.work_once(Event())
+    result = _detail(batch_id)
+    assert result["status"] == "completed", result
+    assert result["sources"][0]["status"] == "succeeded", result["sources"][0]
+    assert result["sources"][0]["collected_count"] == 1
+    assert gallery_url in requests and "https://gallery.example/about" not in requests
+
+
+def test_discovery_stops_when_the_image_target_is_reached(gallery, monkeypatch):
+    add_page, requests, _annotations, _adapter_calls, _pages, _images = gallery
+    add_page(COLLECTION, [1, 2, 3, 4, 5])
+    batch_id = _start_discovery(monkeypatch, [COLLECTION], target_images=1)
+    assert discovery.work_once(Event())
+    result = _detail(batch_id)
+    assert result["target_images"] == 1 and result["collected_images"] == 1
+    assert result["sources"][0]["collected_count"] == 1
+    assert len([url for url in requests if "/assets/" in url]) == 1
 
 
 def test_rendered_urls_are_collected_when_static_html_has_no_image(gallery, monkeypatch):
@@ -411,8 +443,8 @@ def test_rendered_urls_are_collected_when_static_html_has_no_image(gallery, monk
     def recover(*_args, **_kwargs):
         raise ValueError("入口页面没有可下载的 JPEG/PNG")
 
-    monkeypatch.setattr(backend, "recover_collection", recover)
-    monkeypatch.setattr(backend, "render_image_urls", lambda entry, hosts: ["https://gallery.example/assets/9.png"])
+    monkeypatch.setattr(backend.parsing, "recover_collection", recover)
+    monkeypatch.setattr(backend.parsing, "render_image_urls", lambda entry, hosts: ["https://gallery.example/assets/9.png"])
     batch_id = _start_discovery(monkeypatch, [url])
     assert discovery.work_once(Event())
     result = _detail(batch_id)
@@ -468,7 +500,7 @@ def test_json_adapter_replay_stable_ids_and_versions(gallery, monkeypatch):
         return {"kind": "json_list", "entry_url": COLLECTION, "items_path": "$.entries", "image_field": "image_url",
                 "id_field": "id", "next_path": "", "media_hosts": []}
 
-    monkeypatch.setattr(backend, "_run_codex", json_rule)
+    monkeypatch.setattr(backend.agent, "_run_codex", json_rule)
     json_page((1, 2, 3))
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
     assert discovery.work_once(Event())
@@ -483,7 +515,7 @@ def test_json_adapter_replay_stable_ids_and_versions(gallery, monkeypatch):
     queued = client.post(f"/api/sources/{source_id}/run", json={"revalidate": True, "discipline": "数学"}).json()["id"]
     assert discovery.work_once(Event())
     assert _detail(queued)["status"] == "completed"
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         assert [row[0] for row in db.execute("SELECT version FROM gallery_adapters ORDER BY version")] == [1, 2]
 
 
@@ -500,8 +532,8 @@ def test_exploration_can_pass_twenty_and_exhausts_after_three_empty_rounds(galle
 
     def complete_candidate(batch_id, source_id, *_):
         collected.append(source_id)
-        backend._event(batch_id, source_id, "complete", "succeeded")
-        with backend.connect() as db:
+        backend.settings._event(batch_id, source_id, "complete", "succeeded")
+        with backend.db.connect() as db:
             db.execute("UPDATE gallery_candidates SET state='succeeded' WHERE batch_id=? AND source_id=?", (batch_id, source_id))
         return True
 
@@ -523,9 +555,9 @@ def test_restart_recovers_claimed_candidate_without_searching_again(gallery, mon
     assert discovery._take_job()["batch_id"] == batch_id
     source_id, _ = discovery._claim_candidate(batch_id, COLLECTION, COLLECTION, "几何图集", "数学", "直角三角形")
     candidates = [(url, url, "几何图集", "数学") for url in [COLLECTION, SECOND]]
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         db.execute("UPDATE gallery_jobs SET search_page=? WHERE batch_id=?", (json.dumps(candidates), batch_id))
-    backend.init_db()
+    backend.db.init_db()
     monkeypatch.setattr(discovery, "search", lambda _: pytest.fail("已保存的搜索页可达到目标，无需重新搜索"))
     assert discovery.work_once(Event())
     assert len(adapter_calls) == 0
@@ -547,9 +579,9 @@ def test_collection_and_incremental_skip_unrelated_images_before_writing_records
         cases.append((context, stage))
         return unrelated if blob in {images.get(4), images.get(6)} else VISION_RELATED
 
-    monkeypatch.setattr(backend, "_screen_image", screen)
+    monkeypatch.setattr(backend.vision, "_screen_image", screen)
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         db.execute("UPDATE gallery_jobs SET topic='坐标系' WHERE batch_id=?", (batch_id,))
     assert discovery.work_once(Event())
     detail = _detail(batch_id)
@@ -564,7 +596,7 @@ def test_collection_and_incremental_skip_unrelated_images_before_writing_records
     run = client.post(f"/api/sources/{source_id}/run", json={}).json()["id"]
     assert discovery.work_once(Event())
     assert _detail(run)["sources"][0]["collected_count"] == 1 and len(annotation_calls) == 5
-    with backend.connect() as db:
+    with backend.db.connect() as db:
         assert {row[0] for row in db.execute("SELECT file FROM records")} == {f"{i}.png" for i in [1, 2, 3, 5, 7]}
         assert db.execute("SELECT COUNT(*) FROM image_observations WHERE outcome='unrelated'").fetchone()[0] == 2
 
@@ -586,7 +618,7 @@ def test_agent_image_select_uses_only_observed_suffixes_and_collection_skips_thu
         return {"kind": evidence["kind"], "entry_url": evidence["entry_url"], "media_hosts": [],
                 "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
 
-    monkeypatch.setattr(backend, "_run_codex", run_codex)
+    monkeypatch.setattr(backend.agent, "_run_codex", run_codex)
     batch_id = _start_discovery(monkeypatch, [entry])
     assert discovery.work_once(Event())
     detail = _detail(batch_id)
@@ -604,8 +636,8 @@ def test_resume_cancelled_discovery_keeps_failures_and_search_progress(gallery, 
     add_page(resumed, [4, 5, 6])
     batch_id = _start_discovery(monkeypatch, [COLLECTION], target=2)
     saved = [[resumed, resumed, "续搜", "数学"]]
-    now = backend.now()
-    with backend.connect() as db:
+    now = backend.db.now()
+    with backend.db.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("UPDATE batches SET status='cancelled' WHERE id=?", (batch_id,))
         db.execute("""UPDATE gallery_jobs SET state='cancelled', search_rounds=2, empty_rounds=1, search_page=?
@@ -658,3 +690,137 @@ def test_resume_cancelled_discovery_keeps_failures_and_search_progress(gallery, 
     assert not any("failed.example" in url for url in requests)
     statuses = {task["source_id"]: task["status"] for task in _detail(batch_id)["sources"]}
     assert statuses["failed-src"] == "failed"
+
+
+def _with_anchor(pages, url, href, text):
+    html, mime, final = pages[url]
+    pages[url] = (f'<a href="{href}">{text}</a>'.encode() + html, mime, final)
+
+
+def _section_codex(section):
+    def codex(prompt, _model, *, schema):
+        if schema == backend.agent.EXPLORE_SCHEMA:
+            return {"summary": "图库", "page_urls": [section], "notes": ""}
+        if schema == discovery.IMAGE_SELECT_FIELDS:
+            return {"drop_fragments": [], "strip_suffixes": []}
+        evidence = json.loads(prompt.split("\n")[-1])
+        return {"kind": evidence.get("kind", "html_images"), "entry_url": evidence.get("entry_url", COLLECTION),
+                "media_hosts": [], "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
+    return codex
+
+
+def test_incremental_opens_a_column_saved_adapter_did_not_include(gallery, monkeypatch):
+    add_page, requests, _, _, pages, _ = gallery
+    section = "https://gallery.example/atlas"
+    plates = "https://gallery.example/plates"
+    add_page(COLLECTION, [1, 2])
+    add_page(section, [3])
+    _with_anchor(pages, COLLECTION, "/atlas", "图库")
+
+    def codex(prompt, _model, *, schema):
+        if schema == backend.agent.EXPLORE_SCHEMA:
+            evidence = json.loads(prompt.split("\n")[-1])
+            urls = [item["url"] for item in evidence.get("links") or [] if isinstance(item, dict) and item.get("url")]
+            return {"summary": "", "page_urls": urls[:4], "notes": ""}
+        if schema == discovery.IMAGE_SELECT_FIELDS:
+            return {"drop_fragments": [], "strip_suffixes": []}
+        evidence = json.loads(prompt.split("\n")[-1])
+        return {"kind": evidence.get("kind", "html_images"), "entry_url": evidence.get("entry_url", COLLECTION),
+                "media_hosts": [], "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
+
+    monkeypatch.setattr(backend.agent, "_run_codex", codex)
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    source_id = _detail(batch_id)["sources"][0]["source_id"]
+    assert section in requests
+    add_page(plates, [4])
+    _with_anchor(pages, COLLECTION, "/plates", "专辑")
+    requests.clear()
+    run = client.post(f"/api/sources/{source_id}/run", json={})
+    assert run.status_code == 202, run.text
+    assert discovery.work_once(Event())
+    incremental = _detail(run.json()["id"])
+    assert plates in requests
+    assert incremental["sources"][0]["collected_count"] == 1
+    assert incremental["status"] == "completed"
+
+
+def test_entry_with_images_still_opens_the_chosen_section(gallery, monkeypatch):
+    add_page, requests, _, _, pages, _ = gallery
+    section = "https://gallery.example/atlas"
+    add_page(COLLECTION, [1, 2])
+    add_page(section, [3])
+    _with_anchor(pages, COLLECTION, "/atlas", "图库")
+    monkeypatch.setattr(backend.agent, "_run_codex", _section_codex(section))
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    detail = _detail(batch_id)
+    assert section in requests
+    assert detail["sources"][0]["collected_count"] == 3
+    assert detail["sources"][0]["status"] == "succeeded"
+
+
+def test_next_pages_continue_past_the_old_three_page_cap(gallery, monkeypatch):
+    add_page, requests, _, _, _, _ = gallery
+    urls = [COLLECTION] + [f"{COLLECTION}?page={index}" for index in range(2, 6)]
+    for index, url in enumerate(urls):
+        add_page(url, [index + 1], more=urls[index + 1] if index + 1 < len(urls) else None)
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    task = _detail(batch_id)["sources"][0]
+    assert task["collected_count"] == 5
+    assert task["status"] == "succeeded"
+    assert urls[4] in requests
+
+
+def test_visible_next_link_is_followed_without_rel_next(gallery, monkeypatch):
+    add_page, requests, _, _, pages, _ = gallery
+    nxt = COLLECTION + "?page=2"
+    add_page(COLLECTION, [1])
+    add_page(nxt, [2])
+    _with_anchor(pages, COLLECTION, "?page=2", "下一页")
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    assert nxt in requests
+    assert _detail(batch_id)["sources"][0]["collected_count"] == 2
+
+
+def test_unrelated_images_do_not_skip_a_later_section(gallery, monkeypatch):
+    add_page, requests, _, _, pages, images = gallery
+    section = "https://gallery.example/atlas"
+    add_page(COLLECTION, [1, 2, 3, 4, 5])
+    add_page(section, [6])
+    _with_anchor(pages, COLLECTION, "/atlas", "图库")
+    monkeypatch.setattr(backend.agent, "_run_codex", _section_codex(section))
+
+    def screen(blob, _context, _settings, *, stage):
+        if blob == images[6]:
+            return VISION_RELATED
+        return {**VISION_RELATED, "relevance": "unrelated", "reason": "首页装饰图", "subject": "", "image_type": ""}
+
+    monkeypatch.setattr(backend.vision, "_screen_image", screen)
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    task = _detail(batch_id)["sources"][0]
+    assert section in requests
+    assert task["collected_count"] == 1
+    assert task["status"] == "succeeded", task["error"]
+
+
+def test_failed_agent_falls_back_to_a_visible_section_word(gallery, monkeypatch):
+    add_page, requests, _, _, pages, _ = gallery
+    section = "https://gallery.example/atlas"
+    add_page(COLLECTION, [1])
+    add_page(section, [2])
+    _with_anchor(pages, COLLECTION, "/atlas", "图库")
+
+    def codex(_prompt, _model, *, schema):
+        if schema == backend.agent.EXPLORE_SCHEMA:
+            raise ValueError("codex down")
+        return {"drop_fragments": [], "strip_suffixes": []}
+
+    monkeypatch.setattr(backend.agent, "_run_codex", codex)
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    assert section in requests
+    assert _detail(batch_id)["sources"][0]["collected_count"] == 2

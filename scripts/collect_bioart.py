@@ -32,7 +32,9 @@ import certifi
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-import app as core  # noqa: E402
+import app  # noqa: E402
+from app import db as storage
+from app.records import image_quality, log_event
 
 BASE = "https://bioart.niaid.nih.gov"
 SOURCE_ID = "6a494889-170f-43b4-bc7e-0f30546f8abb"
@@ -213,14 +215,14 @@ def save_state(path: Path, state: dict) -> None:
 
 
 def ingest_png(batch_id: str, record: dict, blob: bytes) -> str:
-    digest, quality, note = core.image_quality(blob)
+    digest, quality, note = image_quality(blob)
     ext = detect_ext(blob, "") or ".png"
     filename = f"{record['accession'].lower()}_{slug(record['title'], str(record['id']))}{ext}"
     record_id = hashlib.sha256(f"{batch_id}:{SOURCE_ID}:{record['png_url']}".encode()).hexdigest()[:32]
     stored = f"{batch_id}_{record_id}_{filename}"
-    stored_path = core.IMAGE_DIR / stored
+    stored_path = storage.IMAGE_DIR / stored
     with _db_lock:
-        with core.connect() as db:
+        with storage.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             ensure_source(db)
             if db.execute("SELECT 1 FROM provenance WHERE source_url=?", (record["png_url"],)).fetchone():
@@ -292,7 +294,7 @@ def ingest_png(batch_id: str, record: dict, blob: bytes) -> str:
                        progress=MIN(99,progress+1),updated_at=? WHERE batch_id=? AND source_id=?""",
                     (len(blob), now(), batch_id, SOURCE_ID),
                 )
-                core.log_event(db, record_id, "collected", f"NIH BioArt {record['accession']}")
+                log_event(db, record_id, "collected", f"NIH BioArt {record['accession']}")
                 db.commit()
             except Exception:
                 stored_path.unlink(missing_ok=True)
@@ -364,7 +366,7 @@ def _process_id(bioart_id: int, out: Path, batch_id: str | None) -> tuple[int, s
 
 def start_batch(existing_id: str | None = None) -> str:
     batch_id = existing_id or str(uuid4())
-    with core.connect() as db:
+    with storage.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         ensure_source(db)
         known = db.execute("SELECT id FROM batches WHERE id=?", (batch_id,)).fetchone()
@@ -394,7 +396,7 @@ def start_batch(existing_id: str | None = None) -> str:
 
 
 def finish_batch(batch_id: str, detail: str, *, failed: bool = False) -> None:
-    with core.connect() as db:
+    with storage.connect() as db:
         db.execute(
             """UPDATE batch_sources SET status=?,stage='complete',progress=100,error=?,updated_at=?
                WHERE batch_id=? AND source_id=?""",
