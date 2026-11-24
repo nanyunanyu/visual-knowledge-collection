@@ -5,7 +5,7 @@ import { DataAnalysis, Picture, CircleCheck, Files, Setting, Connection, Moon, S
 const route = useRoute();
 const pageClass = computed(() => {
   const key = route.path.replace(/^\//, "").replace(/\//g, "-") || "home";
-  return `page-${key}${/^\/(records|quality)\//.test(route.path) ? " page-record-detail" : ""}`;
+  return `page-${key}${/^\/(records|quality|batches)\//.test(route.path) ? " page-record-detail" : ""}`;
 });
 const theme = ref<"light" | "dark">("light");
 try { if (localStorage.getItem("visual-factory-theme") === "dark") theme.value = "dark"; } catch {}

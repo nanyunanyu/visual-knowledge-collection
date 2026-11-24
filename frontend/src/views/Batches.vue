@@ -1,20 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { RefreshRight } from "@element-plus/icons-vue";
-import { api, date, statusText, statusType, visionLabels, type Data, type VisionSummary, type VisionState } from "../api";
-const rows=ref<Data[]>([]),sources=ref<Data[]>([]),loading=ref(false),open=ref(false),busy=ref(false),selected=ref<string[]>([]),batchName=ref(""),detailOpen=ref(false),detail=ref<Data|null>(null),events=ref<Data[]>([]),timer=ref<number>();
+import { api, date, statusText, statusType, type Data } from "../api";
+const rows=ref<Data[]>([]),sources=ref<Data[]>([]),loading=ref(false),open=ref(false),busy=ref(false),selected=ref<string[]>([]),batchName=ref("");
 const route=useRoute(),router=useRouter(),zipInput=ref<HTMLInputElement>(),importing=ref(false);
 const sourcesLoading = ref(false), sourcesError = ref(""), sourceQuery = ref(""), sourcePage = ref(1), sourceTotal = ref(0);
 const sourcePageSize = 25;
-const taskPage = ref(1), candidatePage = ref(1), detailPageSize = 100;
-let sourceRequest = 0, detailRequest = 0;
-const vision = ref<VisionSummary | null>(null), startingVision = ref(false), stoppingVision = ref(false), detailError = ref("");
+let sourceRequest = 0;
 const resumeRow = ref<Data | null>(null);
-const visionStates = (Object.keys(visionLabels) as VisionState[]).filter(key => key !== "not_applicable");
-const visionFailed = computed(() => (vision.value?.counts.recognition_failed || 0) + (vision.value?.counts.generation_failed || 0));
-const visionPercent = computed(() => vision.value?.job?.total ? Math.floor(100 * vision.value.job.processed / vision.value.job.total) : 0);
 const createMode = ref<"discovery" | "manual">("discovery");
 const discoveryConfig = ref<Data | null>(null);
 const discipline = ref("");
@@ -38,13 +32,8 @@ const pageRows = computed(() => filteredRows.value.slice((batchPage.value - 1) *
 watch([projectFilter, statusFilter, batchQuery], () => { batchPage.value = 1; });
 watch(() => filteredRows.value.length, total => { batchPage.value = Math.min(batchPage.value, Math.max(1, Math.ceil(total / batchPageSize))); });
 const batchKind: Record<string, string> = { discovery: "自主探索", incremental: "增量采集", revalidate: "重新验证" };
-const candidateLabels: Record<string, string> = { duplicate: "跳过", testing: "验证中", collecting: "采集中", succeeded: "已采集", partial: "待继续", no_images: "无新增图片", failed: "未通过", cancelled: "已取消" };
 const selectedIds = computed(() => new Set(selected.value));
 const validTarget = computed(() => Number.isSafeInteger(targetSources.value) && targetSources.value > 0);
-function sourceHref(value: unknown) {
-  const match = String(value || "").trim().match(/https?:\/\/[^\s，,、；;）)】]+/i);
-  return match ? match[0].replace(/[.,，、；;。)）】]+$/g, "") : "";
-}
 async function load() {
   loading.value = true;
   try {
@@ -103,7 +92,6 @@ async function moveBatch() {
     });
     Object.assign(row, result);
     movingBatch.value = null;
-    if (detail.value && detail.value.id === row.id) Object.assign(detail.value, result);
     ElMessage.success(`已移至「${result.project_name}」`);
     await load();
   } catch (e) { ElMessage.error((e as Error).message); }
@@ -133,9 +121,7 @@ async function createDiscovery() {
     open.value = false;
     batchName.value = "";
     ElMessage.success("自主探索已排队");
-    await load();
-    const row = rows.value.find(item => item.id === result.id);
-    if (row) await show(row);
+    await router.push("/batches/" + result.id);
   } catch (e) {
     ElMessage.error((e as Error).message);
   } finally {
@@ -154,67 +140,10 @@ async function create() {
     selected.value = [];
     batchName.value = "";
     ElMessage.success("采集批次已启动");
-    await load();
-    const row = rows.value.find(item => item.id === result.id);
-    if (row) await show(row);
+    await router.push("/batches/" + result.id);
   } catch (e) { ElMessage.error((e as Error).message); }
   finally { busy.value = false; }
 }
-async function show(row:Data){stopPolling();taskPage.value=1;candidatePage.value=1;detail.value=row;vision.value=null;events.value=[];detailError.value="";detailOpen.value=true;await refreshDetail();if(detailOpen.value && detail.value?.id === row.id)timer.value=window.setInterval(refreshDetail,2500);}
-async function refreshDetail(){
-  if (!detail.value || !detailOpen.value) return;
-  const id = detail.value.id;
-  const request = ++detailRequest;
-  const params = new URLSearchParams({ source_offset: String((taskPage.value - 1) * detailPageSize),
-    candidate_offset: String((candidatePage.value - 1) * detailPageSize) });
-  try {
-    const result = await api<{ status: string; events: Data[]; sources: Data[]; source_total: number; discovery: Data | null; vision: VisionSummary; target_images: number; collected_images: number }>(`/batches/${id}/sources?${params}`);
-    if (request !== detailRequest || !detailOpen.value || detail.value?.id !== id) return;
-    events.value = result.events;
-    vision.value = result.vision;
-    detail.value = { ...detail.value, status: result.status, source_tasks: result.sources, source_total: result.source_total, discovery: result.discovery, target_images: result.target_images, collected_images: result.collected_images };
-    detailError.value = "";
-    const row = rows.value.find(row => row.id === id);
-    if (row) row.status = result.status;
-  } catch (e) {
-    if (request === detailRequest && detailOpen.value && detail.value?.id === id) detailError.value = (e as Error).message;
-  }
-}
-async function stopVision() {
-  if (!detail.value || vision.value?.job?.status !== "running" || stoppingVision.value) return;
-  stoppingVision.value = true;
-  try {
-    await api(`/batches/${detail.value.id}/vision/cancel`, { method: "POST" });
-    ElMessage.success("已停止识别，正在处理的这一张会完成");
-  } catch (e) { ElMessage.error((e as Error).message); }
-  finally { await refreshDetail(); stoppingVision.value = false; }
-}
-async function retryVision() {
-  if (!detail.value || !vision.value?.can_retry || startingVision.value) return;
-  startingVision.value = true;
-  try {
-    const result = await api<{ total: number }>(`/batches/${detail.value.id}/vision/retry`, { method: "POST" });
-    ElMessage.success(`已提交 ${result.total} 张图片补跑`);
-  } catch (e) { ElMessage.error((e as Error).message); }
-  finally { await refreshDetail(); startingVision.value = false; }
-}
-async function recheckVision() {
-  const id = detail.value?.id;
-  if (!id || !vision.value?.can_recheck || startingVision.value) return;
-  try {
-    await ElMessageBox.confirm(`对 ${vision.value.legacy_recheck_count} 张旧批次图片重新判定相关性，并为合格图片生成解析。模型调用可能计费。`,
-      "按新标准复核旧批次", { confirmButtonText: "开始复核", cancelButtonText: "取消" });
-  } catch { return; }
-  if (id !== detail.value?.id || !vision.value?.can_recheck || startingVision.value) return;
-  startingVision.value = true;
-  try {
-    const result = await api<{ total: number }>(`/batches/${id}/vision/recheck`, { method: "POST" });
-    ElMessage.success(`已提交 ${result.total} 张旧批次图片复核`);
-  } catch (e) { ElMessage.error((e as Error).message); }
-  finally { await refreshDetail(); startingVision.value = false; }
-}
-function stopPolling(){if(timer.value)window.clearInterval(timer.value);timer.value=undefined;}
-async function retry(row:Data){try{await api(`/batches/${detail.value?.id}/sources/${row.source_id}/retry`,{method:"POST"});ElMessage.success("已在本批次重新排队");await load();await refreshDetail();}catch(e){ElMessage.error((e as Error).message);}}
 async function deleteBatch(row: Data) {
   try {
     await ElMessageBox.confirm(`删除「${row.name}」后，这个批次里的采集记录和图片会一起删除。来源台账会保留。`, "删除批次", { type: "warning", confirmButtonText: "删除", cancelButtonText: "取消" });
@@ -222,11 +151,10 @@ async function deleteBatch(row: Data) {
   try {
     await api(`/batches/${row.id}`, { method: "DELETE" });
     ElMessage.success("已删除批次");
-    if (detail.value?.id === row.id) { detailOpen.value = false; detail.value = null; stopPolling(); }
     await load();
   } catch (e) { ElMessage.error((e as Error).message); }
 }
-async function cancelBatch(row:Data){try{await api(`/batches/${row.id}/cancel`,{method:"POST"});ElMessage.success("已请求取消批次");await load();if(detail.value?.id===row.id)await refreshDetail();}catch(e){ElMessage.error((e as Error).message);}}
+async function cancelBatch(row:Data){try{await api(`/batches/${row.id}/cancel`,{method:"POST"});ElMessage.success("已请求取消批次");await load();}catch(e){ElMessage.error((e as Error).message);}}
 function resumeBatch(row: Data) { resumeRow.value = row; }
 async function confirmResume(retryFailed: boolean) {
   const row = resumeRow.value;
@@ -239,7 +167,6 @@ async function confirmResume(retryFailed: boolean) {
     });
     ElMessage.success(retryFailed ? "已恢复，失败来源会重新尝试" : "已恢复未完成的部分");
     await load();
-    if (detail.value?.id === row.id) await refreshDetail();
   } catch (e) { ElMessage.error((e as Error).message); }
 }
 function batchAction(command: string, row: Data) {
@@ -285,12 +212,9 @@ onMounted(async () => {
     await openCreate();
     router.replace("/batches");
   } else if (typeof route.query.batch === "string") {
-    const row = rows.value.find(item => item.id === route.query.batch);
-    if (row) await show(row);
-    router.replace("/batches");
+    router.replace("/batches/" + route.query.batch);
   }
 });
-onUnmounted(stopPolling);
 </script>
 <template><div class="page-heading"><div><h1>批次管理</h1><p>探索新图库，跟踪试采、适配器验证和增量采集进度。</p></div><div><input ref="zipInput" type="file" accept=".zip,application/zip" hidden @change="importZip"/><el-button :loading="importing" @click="chooseZip">导入已有数据 ZIP</el-button><el-button @click="load">刷新</el-button><el-button type="primary" @click="openCreate">＋ 新建采集批次</el-button></div></div>
 <section class="panel">
@@ -309,7 +233,7 @@ onUnmounted(stopPolling);
   </div>
   <el-table v-loading="loading" :data="pageRows" row-key="id" :empty-text="rows.length ? '没有符合筛选条件的批次' : '创建批次后可在此查看采集进度'">
     <el-table-column label="批次名称" min-width="180" show-overflow-tooltip>
-      <template #default="{row}"><button type="button" class="batch-name" @click="show(row)">{{ row.name }}</button></template>
+      <template #default="{row}"><button type="button" class="batch-name" @click="router.push('/batches/' + row.id)">{{ row.name }}</button></template>
     </el-table-column>
     <el-table-column v-if="!projectFilter" prop="project_name" label="项目" min-width="120" show-overflow-tooltip />
     <el-table-column prop="source_name" label="学科或来源" min-width="150" show-overflow-tooltip />
@@ -399,7 +323,7 @@ onUnmounted(stopPolling);
     </template>
     <el-form-item v-else label="选择来源">
       <div class="source-selection">
-        <el-input v-model="sourceQuery" clearable placeholder="搜索来源名称、学科或图像类型" @input="searchSources" />
+        <el-input v-model="sourceQuery" clearable placeholder="搜索来源名称、学科、图像类型或入口链接" @input="searchSources" />
         <el-button size="small" :disabled="!sources.length || sourcesLoading || !!sourcesError" @click="selectSources(sources.map(s => s.id), true)">选中本页</el-button>
         <el-button size="small" :disabled="!sources.length || sourcesLoading || !!sourcesError" @click="selectSources(sources.map(s => s.id), false)">取消本页</el-button>
         <el-button size="small" :disabled="!selected.length" @click="selected = []">清空所有勾选</el-button>
@@ -432,55 +356,6 @@ onUnmounted(stopPolling);
     <el-button v-else-if="createMode === 'manual'" type="primary" :loading="busy" :disabled="sourcesLoading || !selected.length" @click="create">启动采集</el-button>
   </template>
 </el-dialog>
-<el-dialog v-model="detailOpen" title="批次运行详情" width="min(1080px, calc(100vw - 32px))" align-center class="workspace-dialog" @close="stopPolling">
-  <template v-if="detail">
-    <h3>{{detail.name}}</h3>
-    <p class="muted">{{ detail.project_name || '未分组' }} · 已入库 {{ detail.collected_images ?? detail.total ?? 0 }} 张<span v-if="detail.target_images"> / 目标 {{ detail.target_images }} 张</span></p>
-    <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
-    <el-alert v-if="detail.discovery?.detail" :title="detail.discovery.detail"
-      :type="detail.discovery.accepted_sources >= detail.discovery.target_sources && detail.status === 'completed' ? 'success' : 'warning'" :closable="false" />
-    <section v-if="detail.discovery?.kind === 'discovery'" class="discovery-results">
-      <div class="section-heading">
-        <h3>探索结果</h3>
-        <span class="muted">{{ detail.discovery.discipline || '重点学科' }}{{ detail.discovery.topic ? ` · ${detail.discovery.topic}` : '' }} · 已采集 {{ detail.discovery.accepted_sources }} / {{ detail.discovery.target_sources }} 个图库 · 已搜索 {{ detail.discovery.search_rounds }} 轮</span>
-      </div>
-      <el-table :data="detail.discovery.candidates" empty-text="等待搜索结果">
-        <el-table-column label="图库入口与搜索出处" min-width="240" show-overflow-tooltip>
-          <template #default="{row}"><a :href="row.url" target="_blank" rel="noopener noreferrer">{{ row.url }}</a><br />
-            <a :href="row.origin_url" target="_blank" rel="noopener noreferrer" class="muted">搜索出处 ↗</a></template>
-        </el-table-column>
-        <el-table-column label="结果" width="120"><template #default="{row}"><el-tag effect="plain">{{ candidateLabels[row.state] || row.state }}</el-tag></template></el-table-column>
-        <el-table-column prop="detail" label="说明" min-width="200" show-overflow-tooltip />
-      </el-table>
-      <el-pagination v-if="detail.discovery.candidate_total > detailPageSize" v-model:current-page="candidatePage"
-        :page-size="detailPageSize" :total="detail.discovery.candidate_total" layout="total, prev, pager, next" @change="refreshDetail" />
-    </section>
-    <el-table :data="detail.source_tasks||[]"><el-table-column label="来源" min-width="180" show-overflow-tooltip><template #default="{row}"><a v-if="sourceHref(row.url)" class="batch-name" :href="sourceHref(row.url)" target="_blank" rel="noopener noreferrer">{{ row.name }}</a><span v-else>{{ row.name }}</span></template></el-table-column><el-table-column prop="stage" label="阶段" width="120"/><el-table-column label="状态" width="120"><template #default="{row}"><el-tag :type="statusType[row.status]||'info'">{{statusText[row.status] || row.status}}</el-tag></template></el-table-column><el-table-column prop="progress" label="进度" width="150"><template #default="{row}"><el-progress :percentage="row.progress||0"/></template></el-table-column><el-table-column prop="collected_count" label="已入库" width="82"/><el-table-column prop="error" label="错误/说明" min-width="230" show-overflow-tooltip/><el-table-column label="操作" width="100"><template #default="{row}"><el-button v-if="['failed', 'partial'].includes(row.status)" link type="primary" :disabled="vision?.job?.status==='running'" @click="retry(row)">{{ row.status === 'partial' ? '继续采集' : '重试来源' }}</el-button></template></el-table-column></el-table>
-    <el-pagination v-if="detail.source_total > detailPageSize" v-model:current-page="taskPage"
-      :page-size="detailPageSize" :total="detail.source_total" layout="total, prev, pager, next" @change="refreshDetail" />
-    <section v-if="vision && (Object.keys(vision.counts).length || vision.job || vision.legacy_recheck_count)" class="vision-section" aria-label="AI 处理">
-      <div class="vision-heading"><h3>AI 处理</h3><div>
-        <el-button v-if="vision.legacy_recheck_count" :loading="startingVision" :disabled="!vision.can_recheck || !!detailError" @click="recheckVision">按新标准复核旧批次（{{ vision.legacy_recheck_count }}）</el-button>
-        <el-button v-if="vision.job?.status === 'running'" type="danger" plain :loading="stoppingVision" @click="stopVision">停止识别</el-button>
-        <el-button type="primary" :icon="RefreshRight" :loading="startingVision" :disabled="!vision.can_retry || !!detailError" @click="retryVision">一键补跑 AI</el-button>
-      </div></div>
-      <el-alert v-if="vision.review_running" title="该批次有图片正在图文审核中批量处理" type="info" :closable="false" />
-      <dl class="vision-counts"><div v-for="key in visionStates" v-show="!key.endsWith('_running') || vision.counts[key]" :key="key"><dt>{{ visionLabels[key] }}</dt><dd>{{ vision.counts[key] || 0 }}</dd></div></dl>
-      <div v-if="vision.job" class="vision-progress" aria-live="polite">
-        <span>{{ vision.job.kind === 'recheck' ? '旧批次复核' : '补跑' }}{{ vision.job.status === 'running' ? '中' : vision.job.status === 'completed' ? '结束' : vision.job.status === 'cancelled' ? '已停止' : '中断' }}：{{ vision.job.processed }} / {{ vision.job.total }}</span>
-        <el-progress :percentage="visionPercent" :show-text="false" :status="vision.job.status === 'failed' ? 'exception' : undefined" />
-      </div>
-      <el-alert v-if="vision.job?.error" :title="vision.job.error" type="error" :closable="false" />
-      <el-table v-if="vision.failures.length" :data="vision.failures" max-height="240" aria-label="AI 失败记录">
-        <el-table-column prop="file" label="图片" min-width="160" show-overflow-tooltip />
-        <el-table-column label="失败步骤" width="104"><template #default="{ row }">{{ visionLabels[row.state as VisionState] }}</template></el-table-column>
-        <el-table-column prop="error" label="失败原因" min-width="240" />
-      </el-table>
-      <p v-if="visionFailed > vision.failures.length" class="muted">按文件名显示前 {{ vision.failures.length }} 条，共 {{ visionFailed }} 条失败记录。</p>
-    </section>
-    <h3 style="margin-top:28px">执行事件</h3><el-timeline><el-timeline-item v-for="e in events" :key="e.id" :timestamp="date(e.created_at)" :type="e.status==='failed'?'danger':e.status==='succeeded'?'success':'primary'"><b>{{e.stage}} · {{e.status}}</b><p>{{e.detail}}</p></el-timeline-item></el-timeline>
-  </template>
-</el-dialog>
 <el-dialog :model-value="resumeRow !== null" title="恢复批次" width="min(480px, calc(100vw - 32px))" align-center @close="resumeRow = null">
   <p>被取消打断的搜索和来源会接着跑，已经入库的图片会保留。搜索和视觉模型可能继续计费。</p>
   <template #footer>
@@ -501,15 +376,6 @@ onUnmounted(stopPolling);
 .create-mode { margin-bottom: 4px; }
 .batch-name { background: none; border: 0; padding: 0; color: #438fe1; font: inherit; cursor: pointer; text-align: left; }
 .batch-name:hover { text-decoration: underline; }
-.discovery-results { margin: 16px 0; }
-.discovery-results .section-heading { margin-bottom: 4px; }
 .source-selection { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
 .target-help { margin: 0 0 0 12px; }
-.vision-section{margin-top:24px}
-.vision-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.vision-counts{display:grid;grid-template-columns:repeat(auto-fit,minmax(80px,1fr));gap:12px;margin:12px 0}
-.vision-counts div{padding:8px 0;border-top:1px solid var(--el-border-color-light)}
-.vision-counts dt{font-size:13px;color:var(--el-text-color-secondary)}
-.vision-counts dd{font-size:20px;margin:4px 0 0;font-variant-numeric:tabular-nums}
-.vision-progress{display:grid;gap:8px;margin-bottom:12px}
 </style>
