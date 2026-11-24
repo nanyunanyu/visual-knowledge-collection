@@ -4,11 +4,12 @@ import base64
 import io
 import json
 import re
+import time
 from typing import Literal
 from uuid import uuid4
 from PIL import Image
 from .errors import BusinessError
-from . import constants, provider, records, workers
+from . import constants, fetch, provider, records, workers
 from . import db as storage
 from . import settings as config_store
 from .jobs import repository as jobs
@@ -144,8 +145,11 @@ reason 用中文说明判定依据。相关时必须点出一个明确的主知�
                 result = provider._provider_request(base + "/chat/completions", api_key, action, body, timeout=180)
                 break
             except BusinessError as exc:
-                if "事件流没有可用内容" not in str(exc.detail) or attempt:
+                transient = fetch.is_transient_error(exc.__cause__ or exc)
+                if attempt or not (transient or "事件流没有可用内容" in str(exc.detail)):
                     raise
+                if transient:
+                    time.sleep(1)
         if result is None:
             raise BusinessError(502, f"{action}失败：模型返回的事件流没有可用内容")
         reported = result.get("usage")

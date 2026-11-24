@@ -12,7 +12,7 @@ from sqlalchemy.engine import make_url
 
 
 @contextmanager
-def test_schema():
+def test_schema(revision="head"):
     url = os.getenv("TEST_DATABASE_URL")
     if not url:
         pytest.fail("Set TEST_DATABASE_URL to a dedicated PostgreSQL test database")
@@ -25,7 +25,7 @@ def test_schema():
     previous = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = isolated
     try:
-        command.upgrade(Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")), "head")
+        command.upgrade(Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")), revision)
         yield
     finally:
         from app.infrastructure.database import engine

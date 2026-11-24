@@ -169,6 +169,7 @@ class ProviderConnectionInput(BaseModel):
 class ProviderTestInput(ProviderConnectionInput):
     model: str = Field(default="", max_length=200)
     sub_agent_model: str = Field(default="", max_length=200)
+    reasoning_effort: config_store.ReasoningEffort | None = None
 
 def _connection_settings(kind: str, payload: ProviderConnectionInput) -> tuple[str, str]:
     if kind not in {"agent", "vision"}:
@@ -202,6 +203,7 @@ def test_model_config(kind: str, payload: ProviderTestInput):
             action = f"{role} Responses 连接检查"
             result = _provider_request(base + "/responses", key, action, {
                 "model": model_id, "input": "Reply OK.", "max_output_tokens": 32, "store": False,
+                "reasoning": {"effort": payload.reasoning_effort or config_store._agent_reasoning_effort()},
             })
             if not isinstance(result.get("output"), list) or result.get("status") not in ("completed", "incomplete"):
                 raise BusinessError(502, f"{action}失败：服务未返回兼容的 Responses 结果")

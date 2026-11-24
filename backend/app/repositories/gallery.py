@@ -12,7 +12,10 @@ def batch_details(db: storage.Transaction, batch_id: str, offset: int = 0) -> di
     result.pop("round_had_candidate")
     result.pop("search_page")
     counts = dict(db.execute("SELECT state,COUNT(*) FROM gallery_candidates WHERE batch_id=? GROUP BY state", (batch_id,)))
-    return {**result, "candidate_total": sum(counts.values()), "accepted_sources": counts.get("succeeded", 0),
+    productive_partial = db.execute("""SELECT COUNT(*) FROM gallery_candidates c JOIN batch_sources bs
+        ON bs.batch_id=c.batch_id AND bs.source_id=c.source_id
+        WHERE c.batch_id=? AND c.state='partial' AND bs.collected_count>0""", (batch_id,)).fetchone()[0]
+    return {**result, "candidate_total": sum(counts.values()), "accepted_sources": counts.get("succeeded", 0) + productive_partial,
             "candidates": [dict(row) for row in db.execute("""SELECT url,origin_url,source_id,state,detail FROM gallery_candidates
                 WHERE batch_id=? ORDER BY ordinal LIMIT 100 OFFSET ?""", (batch_id, max(0, offset)))]}
 

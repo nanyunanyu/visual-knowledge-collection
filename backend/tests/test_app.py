@@ -690,12 +690,15 @@ def test_vision_gates_generation_and_preserves_local_check(isolated_collector_db
 
 
 @pytest.mark.parametrize("stage", ["recognition", "generation"])
-def test_vision_retry_only_repeats_failed_stage(isolated_collector_db, vision_provider, stage):
+def test_vision_retry_only_repeats_failed_stage(isolated_collector_db, vision_provider, stage, monkeypatch):
+    monkeypatch.setattr(backend.vision.time, "sleep", lambda *_: None)
     _collected_vision_record()
     failure = HTTPError("https://example.invalid/v1/chat/completions", 429, "limited", {}, None)
-    responses = [failure] if stage == "recognition" else [_vision_response(VISION_RELATED), failure]
-    with patch.object(backend.provider, "urlopen", side_effect=responses), patch.object(backend.workers.threading, "Thread", RunVisionNow):
+    responses = ([] if stage == "recognition" else [_vision_response(VISION_RELATED)]) + [failure, failure]
+    with patch.object(backend.provider, "urlopen", side_effect=responses) as model, \
+         patch.object(backend.workers.threading, "Thread", RunVisionNow):
         assert client.post("/api/batches/vision-batch/vision/retry").status_code == 202
+    assert model.call_count == len(responses)
     result = client.get("/api/batches/vision-batch/sources").json()
     assert result["status"] == "completed"
     assert result["vision"]["counts"] == {f"{stage}_failed": 1}
@@ -823,7 +826,8 @@ def test_collector_keeps_screened_image_when_generation_fails(isolated_collector
         "summary": "test", "adapter": {"kind": "html_images", "entry_url": "https://open.example/page"},
     })
     monkeypatch.setattr(backend.fetch, "_bounded_fetch", _fake_fetch(_png_bytes()))
-    with patch.object(backend.provider, "urlopen", side_effect=[_vision_response(VISION_RELATED), URLError(TimeoutError())]) as model:
+    responses = [_vision_response(VISION_RELATED), URLError(TimeoutError()), URLError(TimeoutError())]
+    with patch.object(backend.provider, "urlopen", side_effect=responses) as model:
         from app.jobs import repository, service
         backend.batches._source_task(batch_id, source_id)
         queued = repository.list_jobs(limit=10, offset=0, batch_id=batch_id, kind="vision_auto")["items"]
@@ -831,7 +835,7 @@ def test_collector_keeps_screened_image_when_generation_fails(isolated_collector
         assert model.call_count == 1
         service.execute(queued[0]["id"], heartbeat=False)
     summary = client.get(f"/api/batches/{batch_id}/sources").json()
-    assert model.call_count == 2
+    assert model.call_count == len(responses)
     assert summary["status"] == "completed" and summary["sources"][0]["status"] == "succeeded"
     assert summary["vision"]["counts"] == {"generation_failed": 1}
     assert "超时" in summary["vision"]["failures"][0]["error"]
@@ -1984,7 +1988,7 @@ def test_later_sources_wait_once_the_image_target_is_reached(isolated_collector_
     backend.batches._dispatch_batch(batch_id)
     assert started == ["keep"]
     sources = {row["source_id"]: row for row in client.get(f"/api/batches/{batch_id}/sources").json()["sources"]}
-    assert sources["skip"]["status"] == "succeeded"
+    assert sources["skip"]["status"] == "skipped"
     assert "已达到批次图片目标" in sources["skip"]["error"]
     assert client.get(f"/api/batches/{batch_id}/sources").json()["collected_images"] == 1
 
@@ -2051,22 +2055,11 @@ def test_render_follows_same_host_pages_only_when_the_entry_has_no_image():
     assert calls == ["https://atlas.example/", "https://atlas.example/topic"]
 
 
-def test_numbered_slice_stack_keeps_one_variant_and_a_spaced_sample():
+def test_numbered_slice_stack_preserves_every_distinct_image_url():
     urls = [f"https://atlas.example/abdomen/avf{number}{variant}.png"
             for number in range(1432, 1483) for variant in ("a", "b", "c")]
     urls.append("https://atlas.example/plates/cell.jpg")
-    kept = backend.parsing.thin_numbered_series(urls)
-    assert kept[0] == "https://atlas.example/abdomen/avf1432a.png"
-    assert kept[-2] == "https://atlas.example/abdomen/avf1482a.png"
-    assert kept[-1] == "https://atlas.example/plates/cell.jpg"
-    assert all(not url.endswith(("b.png", "c.png")) for url in kept)
-    assert len(kept) == 7
-    short = [f"https://atlas.example/fig{number}{variant}.jpg" for number in range(1, 4) for variant in ("a", "b")]
-    assert backend.parsing.thin_numbered_series(short) == [
-        "https://atlas.example/fig1a.jpg", "https://atlas.example/fig2a.jpg", "https://atlas.example/fig3a.jpg"]
-    named = ["https://atlas.example/bioart-000214_Human_Female_Outline.png",
-             "https://atlas.example/bioart-000215_Human_Female_Outline-Type_I.png"]
-    assert backend.parsing.thin_numbered_series(named) == named
+    assert backend.parsing.thin_numbered_series([*urls, urls[0]]) == urls
 
 
 def test_section_fallback_and_next_label_use_only_observed_links(monkeypatch):
@@ -2195,3 +2188,141 @@ def test_manual_collection_follows_a_section_when_the_entry_already_has_images(i
     assert task["status"] == "succeeded", task["error"]
     assert task["collected_count"] == 2
     assert section in requested
+
+
+def test_manual_html_checkpoint_resumes_nested_pages_and_clears_when_done(isolated_collector_db, collector_vision, monkeypatch):
+    source_id = "checkpoint-source"
+    entry = "https://checkpoint.example/home"
+    section = "https://checkpoint.example/gallery"
+    next_page = section + "?page=2"
+    batch_id = _prepare_collect_source(source_id, url=entry)
+    pages = {
+        entry: b'<img src="/scan-001a.png"><a href="/gallery">Gallery</a>',
+        section: b'<img src="/scan-001b.png"><a href="?page=2">2</a>',
+        next_page: b'<img src="/scan-002a.png">',
+    }
+    requests = []
+
+    def get(url, *_args, **_kwargs):
+        requests.append(url)
+        if url in pages:
+            return pages[url], "text/html", url
+        return _png_bytes(), "image/png", url
+
+    monkeypatch.setattr(backend.fetch, "_bounded_fetch", get)
+    monkeypatch.setattr(backend.agent, "_run_codex", lambda *args, **kwargs: {"page_urls": []})
+    monkeypatch.setattr(backend.batches, "MAX_HTML_PAGES_PER_RUN", 2)
+    monkeypatch.setattr(backend.batches.time, "sleep", lambda *_: None)
+    backend.batches._source_task(batch_id, source_id)
+    first = client.get(f"/api/v1/batches/{batch_id}/sources").json()
+    assert first["status"] == "partial"
+    assert first["sources"][0]["collected_count"] == 2
+    assert json.loads(first["sources"][0]["adapter_json"])["crawl_checkpoint"]["pending"] == [next_page]
+
+    response = client.post(f"/api/v1/batches/{batch_id}/sources/{source_id}/retry")
+    assert response.status_code == 202, response.text
+    assert response.json()["job_id"]
+    requests.clear()
+    backend.batches._source_task(batch_id, source_id)
+    second = client.get(f"/api/v1/batches/{batch_id}/sources").json()
+    assert second["status"] == "completed"
+    assert second["sources"][0]["collected_count"] == 3
+    assert not second["sources"][0]["adapter_json"]
+    assert section not in requests
+    assert next_page in requests
+
+
+def test_fetch_retries_remote_disconnect_but_not_certificate_error(monkeypatch):
+    from http.client import RemoteDisconnected
+
+    attempts = []
+    monkeypatch.setattr(backend.batches.time, "sleep", lambda *_: None)
+
+    def disconnected_twice():
+        attempts.append(1)
+        if len(attempts) <= 2:
+            raise RemoteDisconnected("upstream closed connection")
+        return "downloaded"
+
+    assert backend.batches._fetch_with_retry(disconnected_twice) == "downloaded"
+    assert len(attempts) == 3
+    attempts.clear()
+
+    def certificate_error():
+        attempts.append(1)
+        raise URLError(ssl.SSLCertVerificationError(1, "certificate invalid"))
+
+    with pytest.raises(URLError):
+        backend.batches._fetch_with_retry(certificate_error)
+    assert len(attempts) == 1
+
+
+def test_batch_project_create_move_rename_and_count(isolated_collector_db, monkeypatch):
+    monkeypatch.setattr(backend.settings, "_public_profile", lambda _: {"configured": True})
+    imported = client.post("/api/v1/import", files={"file": ("legacy.zip", package([row()]), "application/zip")})
+    assert imported.status_code == 200, imported.text
+    batch_id = imported.json()["id"]
+    create = client.post("/api/v1/projects", json={"name": "  组织学  "})
+    assert create.status_code == 201, create.text
+    project_id = create.json()["id"]
+    assert client.post("/api/v1/projects", json={"name": "组织学"}).status_code == 409
+    before = {item["id"]: item for item in client.get("/api/v1/batches").json()}
+    assert before[batch_id]["project_id"] == "ungrouped"
+    assert client.patch(f"/api/v1/batches/{batch_id}/project", json={"project_id": "unknown"}).status_code == 422
+    moved = client.patch(f"/api/v1/batches/{batch_id}/project", json={"project_id": project_id})
+    assert moved.json()["project_name"] == "组织学"
+    assert client.patch(f"/api/v1/projects/{project_id}", json={"name": "组织学图谱"}).status_code == 200
+    assert client.patch("/api/v1/projects/ungrouped", json={"name": "其他"}).status_code == 409
+
+    _prepare_collect_source("project-source")
+    manual = client.post("/api/v1/batches", json={"kind": "manual", "source_ids": ["project-source"], "project_id": project_id})
+    assert manual.status_code == 202, manual.text
+    assigned = {item["id"]: item for item in client.get("/api/v1/batches").json()}
+    assert assigned[batch_id]["project_name"] == "组织学图谱"
+    assert assigned[manual.json()["id"]]["project_id"] == project_id
+    groups = {p["id"]: p for p in client.get("/api/v1/projects").json()}
+    assert groups[project_id]["batch_count"] == 2
+
+
+def test_agent_reasoning_effort_is_persisted_and_passed_to_cli(isolated_collector_db, monkeypatch):
+    settings = {"base_url": "https://models.example/v1", "main_agent_model": "planner", "sub_agent_model": "worker"}
+    assert client.get("/api/v1/settings").json()["agent"]["reasoning_effort"] == "high"
+    assert client.post("/api/v1/settings/agent", json={**settings, "reasoning_effort": "invalid"}).status_code == 422
+    saved = client.post("/api/v1/settings/agent", json={**settings, "api_key": "test-key", "reasoning_effort": "xhigh"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["reasoning_effort"] == "xhigh"
+    assert client.post("/api/v1/settings/agent", json=settings).json()["reasoning_effort"] == "xhigh"
+    monkeypatch.setattr("shutil.which", lambda _: "/test/bin/codex")
+
+    def run(command, **_kwargs):
+        assert 'model_reasoning_effort="xhigh"' in command
+        Path(command[command.index("--output-last-message") + 1]).write_text('{"summary":"ok","source_order":[]}')
+        return CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(backend.agent.subprocess, "run", run)
+    assert backend.agent._run_codex("plan", "planner", schema=backend.agent.DISPATCH_SCHEMA)["summary"] == "ok"
+    bodies = []
+
+    def respond(_url, _key, _action, body, **_kwargs):
+        bodies.append(body)
+        return {"status": "completed", "output": [{"type": "web_search_call", "status": "completed", "action": {"sources": [{"url": "https://gallery.example/atlas"}]}}]}
+
+    monkeypatch.setattr(backend.provider, "_provider_request", respond)
+    assert client.post("/api/v1/settings/discovery/search-check").is_success
+    assert bodies[0]["reasoning"] == {"effort": "xhigh"}
+    assert client.get("/api/v1/settings/discovery").json()["search_verified"]
+    assert client.post("/api/v1/settings/agent", json={**settings, "reasoning_effort": "medium"}).is_success
+    assert not client.get("/api/v1/settings/discovery").json()["search_verified"]
+
+
+def test_projects_migration_backfills_preexisting_batch():
+    from alembic import command
+    from alembic.config import Config
+    from conftest import test_schema
+
+    with test_schema("0004_vision_ownership"):
+        with backend.db.connect() as db:
+            db.execute("INSERT INTO batches(id,name,created_at) VALUES('existing-batch','历史批次',?)", (backend.db.now(),))
+        command.upgrade(Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")), "head")
+        batch = next(row for row in client.get("/api/v1/batches").json() if row["id"] == "existing-batch")
+        assert batch["project_id"] == "ungrouped" and batch["project_name"] == "未分组"

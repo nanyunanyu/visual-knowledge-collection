@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { RefreshRight } from "@element-plus/icons-vue";
@@ -21,17 +21,81 @@ const discipline = ref("");
 const topic = ref("");
 const targetSources = ref<number>(3);
 const targetImages = ref<number>(0);
+type Project = { id: string; name: string; batch_count: number };
+const ungrouped = "ungrouped";
+const projects = ref<Project[]>([]), projectFilter = ref(""), batchQuery = ref(""), statusFilter = ref("");
+const batchPage = ref(1), batchPageSize = 25;
+const batchProject = ref(ungrouped);
+const projectDialog = ref(false), editingProject = ref<Project | null>(null), projectName = ref("");
+const movingBatch = ref<Data | null>(null), destination = ref(ungrouped), savingProject = ref(false);
+const activeProject = computed(() => projects.value.find(project => project.id === projectFilter.value));
+const filteredRows = computed(() => {
+  const query = batchQuery.value.trim().toLowerCase();
+  return rows.value.filter(row => (!projectFilter.value || row.project_id === projectFilter.value)
+    && (!statusFilter.value || row.status === statusFilter.value)
+    && (!query || [row.name, row.source_name].some(value => String(value || "").toLowerCase().includes(query))));
+});
+const pageRows = computed(() => filteredRows.value.slice((batchPage.value - 1) * batchPageSize, batchPage.value * batchPageSize));
+watch([projectFilter, statusFilter, batchQuery], () => { batchPage.value = 1; });
+watch(() => filteredRows.value.length, total => { batchPage.value = Math.min(batchPage.value, Math.max(1, Math.ceil(total / batchPageSize))); });
 const batchKind: Record<string, string> = { discovery: "自主探索", incremental: "增量采集", revalidate: "重新验证" };
-const candidateLabels: Record<string, string> = { duplicate: "跳过", testing: "验证中", collecting: "采集中", succeeded: "已采集", no_images: "无新增图片", failed: "未通过", cancelled: "已取消" };
+const candidateLabels: Record<string, string> = { duplicate: "跳过", testing: "验证中", collecting: "采集中", succeeded: "已采集", partial: "待继续", no_images: "无新增图片", failed: "未通过", cancelled: "已取消" };
 const selectedIds = computed(() => new Set(selected.value));
 const validTarget = computed(() => Number.isSafeInteger(targetSources.value) && targetSources.value > 0);
 function sourceHref(value: unknown) {
   const match = String(value || "").trim().match(/https?:\/\/[^\s，,、；;）)】]+/i);
   return match ? match[0].replace(/[.,，、；;。)）】]+$/g, "") : "";
 }
-async function load(){loading.value=true;try{rows.value=await api("/batches");}catch(e){ElMessage.error((e as Error).message);}finally{loading.value=false;}}
+async function load() {
+  loading.value = true;
+  try {
+    const [batches, groups] = await Promise.all([api<Data[]>("/batches"), api<Project[]>("/projects")]);
+    rows.value = batches;
+    projects.value = groups;
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { loading.value = false; }
+}
+function editProject(project: Project | null = null) {
+  editingProject.value = project;
+  projectName.value = project?.name || "";
+  projectDialog.value = true;
+}
+async function saveProject() {
+  const name = projectName.value.trim();
+  if (!name || savingProject.value) return;
+  const project = editingProject.value;
+  savingProject.value = true;
+  try {
+    const saved = await api<Project>(project ? `/projects/${project.id}` : "/projects", {
+      method: project ? "PATCH" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+    });
+    projectDialog.value = false;
+    projectFilter.value = saved.id;
+    batchQuery.value = statusFilter.value = "";
+    ElMessage.success(project ? "项目已重命名" : "项目已创建");
+    await load();
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { savingProject.value = false; }
+}
+async function moveBatch() {
+  const row = movingBatch.value;
+  if (!row || destination.value === row.project_id || savingProject.value) return;
+  savingProject.value = true;
+  try {
+    const result = await api<{ project_id: string; project_name: string }>(`/batches/${row.id}/project`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project_id: destination.value }),
+    });
+    Object.assign(row, result);
+    movingBatch.value = null;
+    if (detail.value && detail.value.id === row.id) Object.assign(detail.value, result);
+    ElMessage.success(`已移至「${result.project_name}」`);
+    await load();
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { savingProject.value = false; }
+}
 async function openCreate() {
   createMode.value = "discovery";
+  batchProject.value = projectFilter.value || ungrouped;
   open.value = true;
   discoveryConfig.value = null;
   targetSources.value = 3;
@@ -48,7 +112,7 @@ async function createDiscovery() {
   try {
     const result = await api<{ id: string }>("/batches", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "discovery", name: batchName.value, discipline: discipline.value, topic: topic.value, target_sources: targetSources.value, target_images: targetImages.value || 0 }),
+      body: JSON.stringify({ kind: "discovery", name: batchName.value, discipline: discipline.value, topic: topic.value, target_sources: targetSources.value, target_images: targetImages.value || 0, project_id: batchProject.value }),
     });
     open.value = false;
     batchName.value = "";
@@ -62,7 +126,24 @@ async function createDiscovery() {
     busy.value = false;
   }
 }
-async function create(){if(sourcesLoading.value||!selected.value.length||busy.value)return;busy.value=true;try{await api("/batches",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({kind:"manual",name:batchName.value,source_ids:selected.value,target_images:targetImages.value||0})});open.value=false;selected.value=[];batchName.value="";ElMessage.success("采集批次已启动");await load();}catch(e){ElMessage.error((e as Error).message);}finally{busy.value=false;}}
+async function create() {
+  if (sourcesLoading.value || !selected.value.length || busy.value) return;
+  busy.value = true;
+  try {
+    const result = await api<{ id: string }>("/batches", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "manual", name: batchName.value, source_ids: selected.value, target_images: targetImages.value || 0, project_id: batchProject.value }),
+    });
+    open.value = false;
+    selected.value = [];
+    batchName.value = "";
+    ElMessage.success("采集批次已启动");
+    await load();
+    const row = rows.value.find(item => item.id === result.id);
+    if (row) await show(row);
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { busy.value = false; }
+}
 async function show(row:Data){stopPolling();taskPage.value=1;candidatePage.value=1;detail.value=row;vision.value=null;events.value=[];detailError.value="";detailOpen.value=true;await refreshDetail();if(detailOpen.value && detail.value?.id === row.id)timer.value=window.setInterval(refreshDetail,2500);}
 async function refreshDetail(){
   if (!detail.value || !detailOpen.value) return;
@@ -150,6 +231,10 @@ function batchAction(command: string, row: Data) {
   else if (command === "resume") void resumeBatch(row);
   else if (command === "records") void router.push("/records?batch_id=" + row.id);
   else if (command === "export") void exportBatch(row);
+  else if (command === "project") {
+    destination.value = row.project_id || ungrouped;
+    movingBatch.value = row;
+  }
   else if (command === "delete") void deleteBatch(row);
 }
 async function loadSources() {
@@ -192,7 +277,66 @@ onMounted(async () => {
 onUnmounted(stopPolling);
 </script>
 <template><div class="page-heading"><div><h1>批次管理</h1><p>探索新图库，跟踪试采、适配器验证和增量采集进度。</p></div><div><input ref="zipInput" type="file" accept=".zip,application/zip" hidden @change="importZip"/><el-button :loading="importing" @click="chooseZip">导入已有数据 ZIP</el-button><el-button @click="load">刷新</el-button><el-button type="primary" @click="openCreate">＋ 新建采集批次</el-button></div></div>
-<section class="panel"><el-table v-loading="loading" :data="rows"><el-table-column label="批次名称" min-width="200" show-overflow-tooltip><template #default="{row}"><button type="button" class="batch-name" @click="show(row)">{{ row.name }}</button></template></el-table-column><el-table-column prop="source_name" label="学科或来源" min-width="240" show-overflow-tooltip/><el-table-column label="方式" width="110"><template #default="{row}">{{ batchKind[row.kind] || (row.status === 'imported' ? '导入' : '手选来源') }}</template></el-table-column><el-table-column label="图片目标" width="110"><template #default="{row}">{{ row.target_images ? `${row.total}/${row.target_images}` : "不限" }}</template></el-table-column><el-table-column label="状态" width="150"><template #default="{row}"><el-tag :type="statusType[row.status]||'info'">{{statusText[row.status]||row.status}}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="180"><template #default="{row}">{{date(row.created_at)}}</template></el-table-column><el-table-column label="操作" width="88" fixed="right"><template #default="{row}"><el-dropdown trigger="click" @command="(command: string) => batchAction(command, row)"><el-button link type="primary">操作</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-if="['queued','running'].includes(row.status)" command="cancel">取消</el-dropdown-item><el-dropdown-item v-if="row.status==='cancelled'" command="resume">恢复</el-dropdown-item><el-dropdown-item command="records">审核记录</el-dropdown-item><el-dropdown-item command="export">导出</el-dropdown-item><el-dropdown-item command="delete" divided>删除</el-dropdown-item></el-dropdown-menu></template></el-dropdown></template></el-table-column></el-table><el-empty v-if="!loading&&!rows.length" description="创建批次后可在此查看探索和采集进度"/></section>
+<section class="panel">
+  <div class="batch-filters">
+    <el-select v-model="projectFilter" filterable aria-label="按项目筛选" class="project-filter">
+      <el-option label="全部项目" value="" />
+      <el-option v-for="project in projects" :key="project.id" :label="`${project.name}（${project.batch_count}）`" :value="project.id" />
+    </el-select>
+    <el-button v-if="activeProject && activeProject.id !== ungrouped" @click="editProject(activeProject)">重命名项目</el-button>
+    <el-button @click="editProject()">新建项目</el-button>
+    <el-input v-model="batchQuery" clearable placeholder="搜索批次名称或来源" aria-label="搜索批次" class="batch-query" />
+    <el-select v-model="statusFilter" aria-label="按状态筛选" class="status-filter">
+      <el-option label="全部状态" value="" />
+      <el-option v-for="status in ['queued', 'running', 'partial', 'completed_with_errors', 'no_images', 'completed', 'cancelled', 'imported']"
+        :key="status" :label="statusText[status] || status" :value="status" />
+    </el-select>
+  </div>
+  <el-table v-loading="loading" :data="pageRows" row-key="id" :empty-text="rows.length ? '没有符合筛选条件的批次' : '创建批次后可在此查看采集进度'">
+    <el-table-column label="批次名称" min-width="180" show-overflow-tooltip>
+      <template #default="{row}"><button type="button" class="batch-name" @click="show(row)">{{ row.name }}</button></template>
+    </el-table-column>
+    <el-table-column v-if="!projectFilter" prop="project_name" label="项目" min-width="120" show-overflow-tooltip />
+    <el-table-column prop="source_name" label="学科或来源" min-width="150" show-overflow-tooltip />
+    <el-table-column label="方式" width="100"><template #default="{row}">{{ batchKind[row.kind] || (row.status === 'imported' ? '导入' : '手选来源') }}</template></el-table-column>
+    <el-table-column label="已入库" width="100"><template #default="{row}">{{ row.target_images ? `${row.total} / ${row.target_images}` : row.total }}</template></el-table-column>
+    <el-table-column label="状态" width="106"><template #default="{row}"><el-tag :type="statusType[row.status] || 'info'">{{ statusText[row.status] || row.status }}</el-tag></template></el-table-column>
+    <el-table-column label="创建时间" min-width="145"><template #default="{row}">{{ date(row.created_at) }}</template></el-table-column>
+    <el-table-column label="操作" width="76" fixed="right">
+      <template #default="{row}">
+        <el-dropdown trigger="click" @command="(command: string) => batchAction(command, row)">
+          <el-button link type="primary">操作</el-button>
+          <template #dropdown><el-dropdown-menu>
+            <el-dropdown-item v-if="['queued','running'].includes(row.status)" command="cancel">取消</el-dropdown-item>
+            <el-dropdown-item v-if="row.status === 'cancelled'" command="resume">恢复</el-dropdown-item>
+            <el-dropdown-item command="project">移至项目</el-dropdown-item>
+            <el-dropdown-item command="records">审核记录</el-dropdown-item>
+            <el-dropdown-item command="export">导出</el-dropdown-item>
+            <el-dropdown-item command="delete" divided>删除</el-dropdown-item>
+          </el-dropdown-menu></template>
+        </el-dropdown>
+      </template>
+    </el-table-column>
+  </el-table>
+  <el-pagination v-if="filteredRows.length > batchPageSize" v-model:current-page="batchPage" :page-size="batchPageSize"
+    :total="filteredRows.length" layout="total, prev, pager, next" class="batch-pagination" />
+</section>
+<el-dialog v-model="projectDialog" :title="editingProject ? '重命名项目' : '新建项目'" width="min(420px, calc(100vw - 32px))" align-center>
+  <el-form label-position="top" @submit.prevent="saveProject">
+    <el-form-item label="项目名称"><el-input v-model="projectName" maxlength="120" /></el-form-item>
+  </el-form>
+  <template #footer><el-button @click="projectDialog = false">取消</el-button><el-button type="primary" :loading="savingProject" :disabled="!projectName.trim()" @click="saveProject">保存</el-button></template>
+</el-dialog>
+<el-dialog :model-value="movingBatch !== null" title="移至项目" width="min(420px, calc(100vw - 32px))" align-center @close="movingBatch = null">
+  <el-form label-position="top">
+    <el-form-item :label="movingBatch?.name || '目标项目'">
+      <el-select v-model="destination" filterable aria-label="目标项目" style="width:100%">
+        <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" />
+      </el-select>
+    </el-form-item>
+  </el-form>
+  <template #footer><el-button @click="movingBatch = null">取消</el-button><el-button type="primary" :loading="savingProject" :disabled="destination === movingBatch?.project_id" @click="moveBatch">移动</el-button></template>
+</el-dialog>
 <el-dialog v-model="open" title="新建采集批次" width="min(680px, calc(100vw - 32px))" align-center class="workspace-dialog">
   <el-radio-group v-model="createMode" class="create-mode" @change="createMode === 'manual' && loadSources()">
     <el-radio-button value="discovery">自主探索</el-radio-button>
@@ -200,6 +344,11 @@ onUnmounted(stopPolling);
   </el-radio-group>
   <p class="muted">找到来源后直接采集。入口上的栏目和下一页会一直跟到没有新页面，或达到图片目标。搜索和视觉处理可能产生模型费用。</p>
   <el-form label-position="top">
+    <el-form-item label="所属项目">
+      <el-select v-model="batchProject" filterable style="width:100%">
+        <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" />
+      </el-select>
+    </el-form-item>
     <el-form-item label="批次名称"><el-input v-model="batchName" placeholder="可留空自动生成"/></el-form-item>
     <el-form-item label="目标图片数">
       <el-input-number v-model="targetImages" :min="0" :precision="0" :step="10" />
@@ -255,7 +404,7 @@ onUnmounted(stopPolling);
 <el-dialog v-model="detailOpen" title="批次运行详情" width="min(1080px, calc(100vw - 32px))" align-center class="workspace-dialog" @close="stopPolling">
   <template v-if="detail">
     <h3>{{detail.name}}</h3>
-    <p v-if="detail.target_images" class="muted">合格图片 {{ detail.collected_images || 0 }} / {{ detail.target_images }}</p>
+    <p class="muted">{{ detail.project_name || '未分组' }} · 已入库 {{ detail.collected_images ?? detail.total ?? 0 }} 张<span v-if="detail.target_images"> / 目标 {{ detail.target_images }} 张</span></p>
     <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
     <el-alert v-if="detail.discovery?.detail" :title="detail.discovery.detail"
       :type="detail.discovery.accepted_sources >= detail.discovery.target_sources && detail.status === 'completed' ? 'success' : 'warning'" :closable="false" />
@@ -275,7 +424,7 @@ onUnmounted(stopPolling);
       <el-pagination v-if="detail.discovery.candidate_total > detailPageSize" v-model:current-page="candidatePage"
         :page-size="detailPageSize" :total="detail.discovery.candidate_total" layout="total, prev, pager, next" @change="refreshDetail" />
     </section>
-    <el-table :data="detail.source_tasks||[]"><el-table-column label="来源" min-width="180" show-overflow-tooltip><template #default="{row}"><a v-if="sourceHref(row.url)" class="batch-name" :href="sourceHref(row.url)" target="_blank" rel="noopener noreferrer">{{ row.name }}</a><span v-else>{{ row.name }}</span></template></el-table-column><el-table-column prop="stage" label="阶段" width="120"/><el-table-column label="状态" width="120"><template #default="{row}"><el-tag :type="statusType[row.status]||'info'">{{statusText[row.status] || row.status}}</el-tag></template></el-table-column><el-table-column prop="progress" label="进度" width="150"><template #default="{row}"><el-progress :percentage="row.progress||0"/></template></el-table-column><el-table-column prop="error" label="错误/说明" min-width="230" show-overflow-tooltip/><el-table-column label="操作" width="100"><template #default="{row}"><el-button v-if="row.status==='failed'" link type="primary" :disabled="vision?.job?.status==='running'" @click="retry(row)">重试来源</el-button></template></el-table-column></el-table>
+    <el-table :data="detail.source_tasks||[]"><el-table-column label="来源" min-width="180" show-overflow-tooltip><template #default="{row}"><a v-if="sourceHref(row.url)" class="batch-name" :href="sourceHref(row.url)" target="_blank" rel="noopener noreferrer">{{ row.name }}</a><span v-else>{{ row.name }}</span></template></el-table-column><el-table-column prop="stage" label="阶段" width="120"/><el-table-column label="状态" width="120"><template #default="{row}"><el-tag :type="statusType[row.status]||'info'">{{statusText[row.status] || row.status}}</el-tag></template></el-table-column><el-table-column prop="progress" label="进度" width="150"><template #default="{row}"><el-progress :percentage="row.progress||0"/></template></el-table-column><el-table-column prop="collected_count" label="已入库" width="82"/><el-table-column prop="error" label="错误/说明" min-width="230" show-overflow-tooltip/><el-table-column label="操作" width="100"><template #default="{row}"><el-button v-if="['failed', 'partial'].includes(row.status)" link type="primary" :disabled="vision?.job?.status==='running'" @click="retry(row)">{{ row.status === 'partial' ? '继续采集' : '重试来源' }}</el-button></template></el-table-column></el-table>
     <el-pagination v-if="detail.source_total > detailPageSize" v-model:current-page="taskPage"
       :page-size="detailPageSize" :total="detail.source_total" layout="total, prev, pager, next" @change="refreshDetail" />
     <section v-if="vision && (Object.keys(vision.counts).length || vision.job || vision.legacy_recheck_count)" class="vision-section" aria-label="AI 处理">
@@ -311,6 +460,12 @@ onUnmounted(stopPolling);
 </el-dialog></template>
 
 <style scoped>
+.batch-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; }
+.batch-filters .el-button + .el-button { margin-left: 0; }
+.project-filter { width: 200px; }
+.batch-query { width: 220px; }
+.status-filter { width: 128px; }
+.batch-pagination { margin-top: 16px; }
 .create-mode { margin-bottom: 4px; }
 .batch-name { background: none; border: 0; padding: 0; color: #438fe1; font: inherit; cursor: pointer; text-align: left; }
 .batch-name:hover { text-decoration: underline; }

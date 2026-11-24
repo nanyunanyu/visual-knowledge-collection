@@ -11,7 +11,7 @@ const router = useRouter();
 const galleryOpen = ref(false), galleryRow = ref<Data | null>(null), galleryBusy = ref(false);
 const gallerySubjects = ref<string[]>([]), gallerySubject = ref("");
 const galleryLabels: Record<string, string> = { legacy: "待验证", testing: "验证中", validated: "已验证", ready: "可续采", failed: "需检查", alias: "已合并" };
-const resultLabels: Record<string, string> = { succeeded: "成功", partial: "待继续", failed: "失败", no_images: "无新增" };
+const resultLabels: Record<string, string> = { succeeded: "已入库", partial: "可从断点继续", failed: "失败", no_images: "无新增" };
 const canResume = computed(() => ["ready", "validated"].includes(galleryRow.value?.gallery?.state));
 function canResumeRow(row: Data) { return ["ready", "validated"].includes(row.gallery?.state); }
 async function openGallery(row: Data) {

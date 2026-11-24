@@ -6,7 +6,7 @@ type Kind = "agent" | "vision";
 type Model = { id: string };
 type Action = "models" | "test" | "save";
 const state=ref<Data|null>(null),error=ref(""),loading=ref(false);
-const agent=ref({base_url:"https://api.openai.com/v1",api_key:"",clear_api_key:false,main_agent_model:"",sub_agent_model:""});
+const agent=ref({base_url:"https://api.openai.com/v1",api_key:"",clear_api_key:false,main_agent_model:"",sub_agent_model:"",reasoning_effort:"high"});
 const vision=ref({base_url:"https://api.openai.com/v1",api_key:"",clear_api_key:false,model:""});
 const models = ref<Record<Kind, Model[]>>({agent: [], vision: []});
 const connectionErrors = ref<Record<Kind, string>>({agent: "", vision: ""});
@@ -99,8 +99,8 @@ async function configure(kind: Kind, action: Action) {
     ElMessage.error("请填写子 Agent 模型 ID");
     return;
   }
-  const savePayload = kind === "agent" ? {main_agent_model: model, sub_agent_model: subModel} : {model};
-  const testPayload = kind === "agent" ? {model, sub_agent_model: subModel} : {model};
+  const savePayload = kind === "agent" ? {main_agent_model: model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort} : {model};
+  const testPayload = kind === "agent" ? {model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort} : {model};
   const fields = action === "save" ? savePayload : action === "test" ? testPayload : {};
   const suffix = action === "save" ? "" : `/${action}`;
   pending.value[kind] = action;
@@ -165,6 +165,7 @@ onMounted(load);
       <el-form-item label="API Key"><el-input v-model="agent.api_key" :disabled="agent.clear_api_key" type="password" show-password autocomplete="new-password" :placeholder="state?.agent?.api_key_configured?'留空保留现有密钥':'输入 Agent API Key'"/><div class="field-help">已保存的密钥不会回显。</div><el-checkbox v-if="state?.agent?.api_key_configured" v-model="agent.clear_api_key" @change="agent.api_key = ''">清除已保存的密钥</el-checkbox></el-form-item>
       <el-form-item label="主 Agent 模型"><div class="model-picker"><el-autocomplete v-model="agent.main_agent_model" :fetch-suggestions="agentSuggestions" value-key="id" placeholder="输入或选择模型 ID"/><el-button :loading="pending.agent==='models'" :disabled="agent.clear_api_key" @click="configure('agent', 'models')">获取模型</el-button></div></el-form-item>
       <el-form-item label="子 Agent 模型"><el-autocomplete class="model-input" v-model="agent.sub_agent_model" :fetch-suggestions="agentSuggestions" value-key="id" placeholder="可与主 Agent 使用相同模型"/></el-form-item>
+      <el-form-item label="Agent 思考强度"><el-select v-model="agent.reasoning_effort" style="width:100%"><el-option label="Minimal · 最低" value="minimal"/><el-option label="Low · 较低" value="low"/><el-option label="Medium · 中等" value="medium"/><el-option label="High · 较高（默认）" value="high"/><el-option label="XHigh · 最高" value="xhigh"/></el-select><div class="field-help">同时用于主 Agent 和采集源子 Agent。部分网关或模型只支持部分档位。保存后请重新检查网页搜索。</div></el-form-item>
       <p class="field-help">获取模型使用当前填写的连接，无需先保存。模型 ID 可直接输入。检查连接会实际调用模型，可能计费。</p>
       <p v-if="fetched.agent" class="field-help">{{ models.agent.length ? `已获取 ${models.agent.length} 个可选模型` : '接口未返回可用模型，请手动输入模型 ID' }}</p>
       <el-alert v-if="connectionErrors.agent" :title="connectionErrors.agent" type="error" :closable="false" show-icon class="connection-error" />

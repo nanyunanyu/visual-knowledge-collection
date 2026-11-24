@@ -12,6 +12,17 @@ from urllib.parse import urljoin, urlparse
 from . import constants, provider
 from . import settings as config_store
 
+
+def is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, HTTPError):
+        return exc.code in {408, 425, 429, 500, 502, 503, 504}
+    if isinstance(exc, URLError):
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            return False
+        return isinstance(reason, (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException))
+    return isinstance(exc, (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException))
+
 def _host_allowed(url_or_host: str, allowed_hosts: set[str], extra_hosts: set[str] | None = None) -> bool:
     target = (url_or_host or "").strip()
     if not target:

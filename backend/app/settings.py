@@ -48,6 +48,12 @@ def _redact_secrets(value: str) -> str:
     return value
 
 COLLECTOR_POLICIES = {"open", "strict"}
+ReasoningEffort = Literal["minimal", "low", "medium", "high", "xhigh"]
+AGENT_REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
+
+def _agent_reasoning_effort() -> str:
+    value = _stored_setting("agent.reasoning_effort", "high").strip().lower()
+    return value if value in AGENT_REASONING_EFFORTS else "high"
 
 def _collector_policy() -> str:
     """open: 任意来源都尝试采集，许可判断后移到导出闸门；strict: 保留旧的关键词拦截。"""
@@ -122,7 +128,7 @@ def _profile(kind: str) -> dict[str, str]:
 def _public_profile(kind: str) -> dict[str, Any]:
     value = _profile(kind)
     model_key = "main_agent_model" if kind == "agent" else "model"
-    return {
+    profile = {
         "base_url": value["base_url"],
         "main_agent_model": value.get("main_agent_model", ""),
         "sub_agent_model": value.get("sub_agent_model", ""),
@@ -130,6 +136,9 @@ def _public_profile(kind: str) -> dict[str, Any]:
         "api_key_configured": bool(value["api_key"]),
         "configured": bool(value["api_key"] and value.get(model_key)),
     }
+    if kind == "agent":
+        profile["reasoning_effort"] = _agent_reasoning_effort()
+    return profile
 
 def _provider_base_url(value: str) -> str:
     base_url = value.strip().rstrip("/")
@@ -153,7 +162,8 @@ def _save_profile(kind: str, payload: AgentSettingsInput | VisionSettingsInput) 
         raise BusinessError(422, "更换 Base URL 时请重新输入 API Key，避免向新地址发送旧密钥")
     pairs = {"base_url": base_url}
     if kind == "agent":
-        pairs.update(main_agent_model=payload.main_agent_model.strip(), sub_agent_model=payload.sub_agent_model.strip())
+        pairs.update(main_agent_model=payload.main_agent_model.strip(), sub_agent_model=payload.sub_agent_model.strip(),
+                     reasoning_effort=payload.reasoning_effort or _agent_reasoning_effort())
     else:
         pairs["model"] = payload.model.strip()
     with storage.connect() as db:
@@ -181,6 +191,7 @@ class AgentSettingsInput(BaseModel):
     clear_api_key: bool = False
     main_agent_model: str = Field(min_length=1, max_length=200)
     sub_agent_model: str = Field(min_length=1, max_length=200)
+    reasoning_effort: ReasoningEffort | None = None
 
 class VisionSettingsInput(BaseModel):
     base_url: str = Field(min_length=8, max_length=2000)
@@ -225,5 +236,5 @@ def _event(batch_id: str, source_id: str | None, stage: str, status: str, detail
         if source_id:
             progress = {"adapter": 5, "validation": 20, "collect": 60, "vision": 85, "complete": 100}.get(stage, 0)
             db.execute("UPDATE batch_sources SET stage=?,status=?,error=?,progress=GREATEST(progress,?),updated_at=? WHERE batch_id=? AND source_id=?",
-                       (stage, source_status or status, detail[:2000] if status in {"failed", "partial", "no_images"} else "", progress, storage.now(), batch_id, source_id))
+                       (stage, source_status or status, detail[:2000] if status in {"failed", "partial", "no_images", "skipped"} else "", progress, storage.now(), batch_id, source_id))
         db.commit()

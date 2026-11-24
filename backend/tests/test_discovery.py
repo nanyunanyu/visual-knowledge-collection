@@ -533,7 +533,7 @@ def test_json_adapter_replay_stable_ids_and_versions(gallery, monkeypatch):
     assert not any("/assets/" in url for url in requests)
     queued = client.post(f"/api/sources/{source_id}/run", json={"revalidate": True, "discipline": "数学"}).json()["id"]
     assert discovery.work_once(Event())
-    assert _detail(queued)["status"] == "completed"
+    assert _detail(queued)["status"] == "no_images"
     with backend.db.connect() as db:
         assert [row[0] for row in db.execute("SELECT version FROM gallery_adapters ORDER BY version")] == [1, 2]
 
@@ -626,16 +626,17 @@ def test_agent_image_select_uses_only_observed_suffixes_and_collection_skips_thu
     _, requests, _, _, pages, _ = gallery
     entry = "https://gallery.example/plates"
     html = """<img alt="甲" src="/plates/a_thumb.jpg"><img alt="乙" src="/plates/b_thumb.jpg">
-        <img alt="丙" src="/plates/c.jpg">"""
+        <img alt="丙" src="/plates/c.jpg"><img alt="丁" src="/plates/series-1a.jpg">
+        <img alt="戊" src="/plates/series-1b.jpg">"""
     pages[entry] = (html.encode(), "text/html", entry)
-    for name in ("a.jpg", "b.jpg", "c.jpg"):
+    for name in ("a.jpg", "b.jpg", "c.jpg", "series-1a.jpg", "series-1b.jpg"):
         pages[f"https://gallery.example/plates/{name}"] = (_png_bytes(), "image/png", f"https://gallery.example/plates/{name}")
 
     def run_codex(prompt, model, *, schema):
         evidence = json.loads(prompt.split("\n")[-1])
         if schema == discovery.IMAGE_SELECT_FIELDS:
             assert evidence["candidates"][0]["alt"] == "甲"
-            return {"drop_fragments": ["not-in-path"], "strip_suffixes": ["_thumb", "-invented"]}
+            return {"drop_fragments": ["not-in-path", "/plates/series"], "strip_suffixes": ["_thumb", "b", "-invented"]}
         return {"kind": evidence["kind"], "entry_url": evidence["entry_url"], "media_hosts": [],
                 "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
 
@@ -647,6 +648,7 @@ def test_agent_image_select_uses_only_observed_suffixes_and_collection_skips_thu
     rule = json.loads(detail["sources"][0]["adapter_json"])
     assert rule["image_select"] == {"drop_fragments": [], "strip_suffixes": ["_thumb"]}
     assert not any("_thumb" in url for url in requests)
+    assert {f"{entry}/series-1{variant}.jpg" for variant in "ab"} <= set(requests)
 
 
 def test_resume_cancelled_discovery_keeps_failures_and_search_progress(gallery, monkeypatch):
@@ -845,3 +847,150 @@ def test_failed_agent_falls_back_to_a_visible_section_word(gallery, monkeypatch)
     assert discovery.work_once(Event())
     assert section in requests
     assert _detail(batch_id)["sources"][0]["collected_count"] == 2
+
+
+def test_gallery_checkpoint_and_resume_do_not_rescan_finished_pages(gallery, monkeypatch):
+    from app.jobs import repository, service
+
+    def run_queued_discovery(batch_id):
+        queued = repository.list_jobs(limit=2, offset=0, batch_id=batch_id, kind="gallery_discovery", status="queued")["items"]
+        assert len(queued) == 1
+        service.execute(queued[0]["id"], heartbeat=False)
+
+    add_page, requests, _, _, _, _ = gallery
+    page2 = COLLECTION + "?page=2"
+    page3 = COLLECTION + "?page=3"
+    add_page(COLLECTION, [1, 2], more=page2)
+    add_page(page2, [3, 4], more=page3)
+    add_page(page3, [5])
+    monkeypatch.setattr(discovery, "MAX_GALLERY_PAGES_PER_RUN", 2)
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    run_queued_discovery(batch_id)
+    first = _detail(batch_id)
+    assert first["status"] == "partial"
+    assert first["discovery"]["accepted_sources"] == 1
+    assert first["discovery"]["candidates"][0]["state"] == "partial"
+    source_id = first["sources"][0]["source_id"]
+    assert first["collected_images"] == 4
+    requests.clear()
+    retry = client.post(f"/api/v1/batches/{batch_id}/sources/{source_id}/retry")
+    assert retry.status_code == 202, retry.text
+    run_queued_discovery(batch_id)
+    result = _detail(batch_id)
+    assert result["status"] == "completed"
+    assert result["collected_images"] == 5
+    assert page3 in requests and page2 not in requests and COLLECTION not in requests
+    with backend.db.connect() as db:
+        assert db.execute("SELECT cursor FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()[0] == ""
+
+
+def test_incremental_rebuilds_legacy_static_rule_once_then_reports_no_images(gallery, monkeypatch):
+    add_page, requests, _, _, pages, _ = gallery
+    add_page(COLLECTION, [1])
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    source_id = _detail(batch_id)["sources"][0]["source_id"]
+    with backend.db.connect() as db:
+        rule = json.loads(db.execute("SELECT rule FROM gallery_adapters WHERE source_id=?", (source_id,)).fetchone()[0])
+        rule["image_urls"] = ["https://gallery.example/assets/1.png"]
+        db.execute("UPDATE gallery_adapters SET rule=? WHERE source_id=?", (json.dumps(rule), source_id))
+    section = "https://gallery.example/nested/gallery"
+    page2 = section + "?page=2"
+    add_page(section, [2, 3], more=page2)
+    add_page(page2, [4, 5])
+    pages[COLLECTION] = (f'<a href="{section}">Gallery</a>'.encode(), "text/html", COLLECTION)
+    validation_calls = []
+    original_validate = discovery._validate_gallery
+
+    def validate(*args):
+        validation_calls.append(1)
+        return original_validate(*args)
+
+    monkeypatch.setattr(discovery, "_validate_gallery", validate)
+    run = client.post(f"/api/v1/sources/{source_id}/run", json={})
+    assert run.status_code == 202, run.text
+    assert discovery.work_once(Event())
+    assert _detail(run.json()["id"])["collected_images"] == 4
+    assert page2 in requests and validation_calls == [1]
+    run = client.post(f"/api/v1/sources/{source_id}/run", json={})
+    assert discovery.work_once(Event())
+    unchanged = _detail(run.json()["id"])
+    assert unchanged["status"] == unchanged["sources"][0]["status"] == "no_images"
+    assert validation_calls == [1]
+
+
+def test_incremental_fails_if_replacement_adapter_still_does_not_match(gallery, monkeypatch):
+    add_page, _, _, _, _, _ = gallery
+    add_page(COLLECTION, [1, 2])
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    source_id = _detail(batch_id)["sources"][0]["source_id"]
+    attempts = []
+    repairs = []
+
+    def bad_collect(*_args):
+        attempts.append(1)
+        raise discovery.AdapterChanged("图库结构变更")
+
+    def repair(*_args):
+        repairs.append(1)
+        return source_id
+
+    monkeypatch.setattr(discovery, "_collect_gallery", bad_collect)
+    monkeypatch.setattr(discovery, "_validate_gallery", repair)
+    run = client.post(f"/api/v1/sources/{source_id}/run", json={})
+    assert discovery.work_once(Event())
+    result = _detail(run.json()["id"])
+    assert result["status"] == "completed_with_errors"
+    assert result["sources"][0]["status"] == "failed"
+    assert len(attempts) == 2 and len(repairs) == 1
+
+
+def test_gallery_does_not_complete_a_page_with_a_temporary_media_failure(gallery, monkeypatch):
+    add_page, requests, _, _, _, _ = gallery
+    page2 = COLLECTION + "?page=2"
+    add_page(COLLECTION, [1, 2], more=page2)
+    add_page(page2, [3])
+    failing_url = "https://gallery.example/assets/2.png"
+    original_fetch = backend.fetch._bounded_fetch
+
+    def temporarily_unavailable(url, *args, **kwargs):
+        if url == failing_url:
+            requests.append(url)
+            raise ConnectionResetError("temporary media failure")
+        return original_fetch(url, *args, **kwargs)
+
+    monkeypatch.setattr(backend.fetch, "_bounded_fetch", temporarily_unavailable)
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    assert discovery.work_once(Event())
+    partial = _detail(batch_id)
+    source_id = partial["sources"][0]["source_id"]
+    assert partial["status"] == "partial" and partial["collected_images"] == 2
+    assert requests.count(failing_url) == 3
+    monkeypatch.setattr(backend.fetch, "_bounded_fetch", original_fetch)
+    requests.clear()
+    run = client.post(f"/api/v1/sources/{source_id}/run", json={})
+    assert run.status_code == 202, run.text
+    assert discovery.work_once(Event())
+    result = _detail(run.json()["id"])
+    assert result["status"] == "completed" and result["collected_images"] == 1
+    assert page2 not in requests and failing_url in requests
+
+
+def test_gallery_follows_nested_index_and_numbered_detail_pages(gallery, monkeypatch):
+    add_page, requests, _, _, pages, _ = gallery
+    root = "https://gallery.example/"
+    section = root + "GENERAL.html"
+    index = root + "CELLHTML/CELLIDX.html"
+    first = root + "CELLHTML/CELL001.html"
+    second = root + "CELLHTML/CELL002.html"
+    pages[root] = (b'<a href="GENERAL.html"><img src="menu.gif" alt="Image archive"></a>', "text/html", root)
+    pages[section] = (b'<a href="CELLHTML/CELLIDX.html">Cell structures</a>', "text/html", section)
+    pages[index] = (b'<a href="CELL001.html">First example</a><a href="CELL002.html">Second example</a>', "text/html", index)
+    add_page(first, [1])
+    add_page(second, [2])
+    batch_id = _start_discovery(monkeypatch, [root])
+    assert discovery.work_once(Event())
+    detail = _detail(batch_id)
+    assert detail["status"] == "completed" and detail["collected_images"] == 2
+    assert {section, index, first, second} <= set(requests)

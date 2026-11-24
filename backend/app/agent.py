@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from typing import Any
 from pathlib import Path, PurePosixPath
 from . import settings as config_store
@@ -55,7 +56,6 @@ EXPLORE_SCHEMA = _codex_object_schema(
 EXPLORE_FETCHES = 6
 
 def _run_codex(prompt: str, model: str, *, schema: dict[str, Any]) -> dict[str, Any]:
-    before_external_call()
     profile = config_store._profile("agent")
     if not profile["api_key"]:
         raise ValueError("Agent 模型未配置 API Key")
@@ -67,9 +67,29 @@ def _run_codex(prompt: str, model: str, *, schema: dict[str, Any]) -> dict[str, 
         codex_home.mkdir(mode=0o700)
         schema_path, answer_path = Path(folder)/"schema.json", Path(folder)/"answer.json"
         schema_path.write_text(json.dumps(schema))
-        command = [codex,"exec","--ignore-user-config","--ignore-rules","--skip-git-repo-check","--ephemeral","--sandbox","read-only","--output-schema",str(schema_path),"--output-last-message",str(answer_path),"--model",model,"-c",'model_provider="source_factory"',"-c",'model_providers.source_factory.name="OpenAI compatible"',"-c",'model_providers.source_factory.wire_api="responses"',"-c",'model_providers.source_factory.requires_openai_auth=false',"-c",'model_providers.source_factory.supports_websockets=false',"-c",'model_providers.source_factory.base_url='+json.dumps(base_url),"-c",'model_providers.source_factory.env_key="SOURCE_AGENT_API_KEY"',"-"]
+        effort = config_store._agent_reasoning_effort()
+        command = [codex,"exec","--ignore-user-config","--ignore-rules","--skip-git-repo-check","--ephemeral","--sandbox","read-only","--output-schema",str(schema_path),"--output-last-message",str(answer_path),"--model",model,"-c",f'model_reasoning_effort="{effort}"',"-c",'model_provider="source_factory"',"-c",'model_providers.source_factory.name="OpenAI compatible"',"-c",'model_providers.source_factory.wire_api="responses"',"-c",'model_providers.source_factory.requires_openai_auth=false',"-c",'model_providers.source_factory.supports_websockets=false',"-c",'model_providers.source_factory.base_url='+json.dumps(base_url),"-c",'model_providers.source_factory.env_key="SOURCE_AGENT_API_KEY"',"-"]
         inherited = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR") if key in os.environ}
         env = {**inherited,"SOURCE_AGENT_API_KEY":profile["api_key"],"CODEX_HOME":str(codex_home)}
-        result = subprocess.run(command,input=prompt,text=True,capture_output=True,timeout=180,env=env,cwd=folder)
-        if result.returncode: raise ValueError("Codex 来源 Agent 失败：" + result.stderr[-1000:])
-        return json.loads(answer_path.read_text())
+        for attempt in range(2):
+            before_external_call()
+            answer_path.unlink(missing_ok=True)
+            try:
+                result = subprocess.run(command,input=prompt,text=True,capture_output=True,timeout=180,env=env,cwd=folder)
+            except subprocess.TimeoutExpired:
+                if attempt == 0:
+                    time.sleep(1)
+                    continue
+                raise ValueError("Codex 来源 Agent 请求超时，已重试一次")
+            if result.returncode:
+                detail = result.stderr[-1000:]
+                transient = any(token in detail.lower() for token in (
+                    "connection reset", "connection refused", "timed out", "unexpected eof",
+                    "temporarily unavailable", "http 429", "http 502", "http 503", "http 504",
+                ))
+                if attempt == 0 and transient:
+                    time.sleep(1)
+                    continue
+                raise ValueError("Codex 来源 Agent 失败：" + detail)
+            return json.loads(answer_path.read_text())
+        raise ValueError("Codex 来源 Agent 失败")

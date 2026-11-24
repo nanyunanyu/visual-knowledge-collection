@@ -1,7 +1,7 @@
 from fastapi import File, UploadFile
 from starlette.responses import FileResponse, StreamingResponse
 
-from .. import batches, discovery, overview, provider, records, settings, sources, vision
+from .. import batches, discovery, overview, projects, provider, records, settings, sources, vision
 
 
 async def import_records(file: UploadFile = File(...)):
@@ -53,6 +53,10 @@ ROUTES = [
     ('/batches/{batch_id}/vision/recheck', 'POST', vision.recheck_batch_vision, {'status_code': 202}),
     ('/batches/{batch_id}/vision/cancel', 'POST', vision.cancel_batch_vision, {}),
     ('/batches', 'GET', batches.list_batches, {}),
+    ('/projects', 'GET', projects.list_projects, {}),
+    ('/projects', 'POST', projects.create_project, {'status_code': 201}),
+    ('/projects/{project_id}', 'PATCH', projects.rename_project, {}),
+    ('/batches/{batch_id}/project', 'PATCH', projects.assign_batch, {}),
     ('/batches/from-sources', 'POST', batches.create_source_batch, {}),
     ('/batches/{batch_id}/cancel', 'POST', batches.cancel_batch, {}),
     ('/batches/{batch_id}/resume', 'POST', batches.resume_batch, {}),

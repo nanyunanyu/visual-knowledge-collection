@@ -5,7 +5,7 @@ import re
 from typing import Any
 from pathlib import Path, PurePosixPath
 from urllib.error import URLError
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 from PIL import Image
 from . import constants, fetch, agent
 from . import settings as config_store
@@ -82,15 +82,19 @@ def _strip_suffix(url: str, suffix: str) -> str:
     path = str(PurePosixPath(parts.path).with_name(f"{stem[: -len(suffix)]}.{ext}"))
     return urlunparse(parts._replace(path=path))
 
+def _is_thumbnail_suffix(suffix: str) -> bool:
+    return bool(re.fullmatch(r"[-_]?thumb(?:nail)?s?", suffix, re.I) or _SIZE_SUFFIX.fullmatch(suffix))
+
 def _apply_image_select(items: list[dict[str, Any]], image_select: dict[str, Any] | None) -> list[dict[str, Any]]:
     if not image_select:
         return items
     drops = [fragment for fragment in image_select.get("drop_fragments") or [] if isinstance(fragment, str) and fragment]
-    suffixes = [suffix for suffix in image_select.get("strip_suffixes") or [] if isinstance(suffix, str) and suffix]
+    suffixes = [suffix for suffix in image_select.get("strip_suffixes") or []
+                if isinstance(suffix, str) and _is_thumbnail_suffix(suffix)]
     selected = []
     for item in items:
         path = urlparse(item["url"]).path
-        if any(fragment in path for fragment in drops):
+        if _chrome_path(item["url"]) and any(fragment in path for fragment in drops):
             continue
         url = item["url"]
         for suffix in suffixes:
@@ -102,38 +106,10 @@ def _drop_chrome(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     kept = [item for item in items if not _chrome_path(item["url"])]
     return kept or items
 
-_SERIES_NAME = re.compile(r"^(?P<prefix>.*?)(?P<number>\d+)(?P<variant>[A-Za-z])?$")
-
-
 def thin_numbered_series(urls: list[str], *, minimum_run: int = 15, step: int = 10) -> list[str]:
-    """Keep one file per slice number, and sample a long consecutive run instead of every frame."""
-    grouped: dict[str, list[tuple[int, str, str]]] = {}
-    for url in urls:
-        match = _SERIES_NAME.match(PurePosixPath(urlparse(url).path).stem)
-        if match is None:
-            continue
-        grouped.setdefault(match.group("prefix"), []).append(
-            (int(match.group("number")), match.group("variant") or "", url))
-    drop: set[str] = set()
-    for items in grouped.values():
-        numbers = sorted({number for number, _, _ in items})
-        span = numbers[-1] - numbers[0] + 1
-        dense = len(numbers) >= minimum_run and span <= len(numbers) * 2
-        keep_numbers = set(numbers)
-        if dense:
-            start = numbers[0]
-            keep_numbers = {number for number in numbers if (number - start) % step == 0}
-            keep_numbers.add(numbers[-1])
-        by_number: dict[int, list[tuple[str, str]]] = {}
-        for number, variant, url in items:
-            by_number.setdefault(number, []).append((variant, url))
-        for number, variants in by_number.items():
-            variants.sort(key=lambda item: (item[0].lower() not in {"", "a"}, item[0].lower(), item[1]))
-            if number not in keep_numbers:
-                drop.update(url for _, url in variants)
-            else:
-                drop.update(url for _, url in variants[1:])
-    return [url for url in urls if url not in drop]
+    """Compatibility shim: numbered image series are data, never a sampling hint."""
+    del minimum_run, step
+    return list(dict.fromkeys(urls))
 
 
 def _dedupe_candidates(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -171,6 +147,8 @@ class _Links(__import__("html.parser", fromlist=["HTMLParser"]).HTMLParser):
         elif tag == "source" and self._picture is not None and values.get("srcset"):
             self._picture.append(values["srcset"])
         elif tag == "img":
+            if self._anchor_text and not self._anchor_text[-1].strip():
+                self._anchor_text[-1] = values.get("alt") or ""
             srcsets = [values.get("srcset") or "", *(self._picture or [])]
             described = _best_srcset([item for item in srcsets if item])
             self.figures.append({
@@ -332,7 +310,7 @@ def _navigation_targets(raw_links: list[dict[str, str]], base_url: str, hosts: s
             continue
         seen.add(absolute)
         found.append({"url": absolute, "text": (item.get("text") or "")[:80]})
-        if len(found) == 40:
+        if len(found) == 500:
             break
     return found
 
@@ -345,15 +323,16 @@ def _html_navigation(page: bytes, base_url: str, hosts: set[str]) -> list[dict[s
         return []
     return _navigation_targets(parser.page_links, base_url, hosts)
 
-def choose_download_pages(pages: list[dict[str, str]], entry_url: str) -> list[str]:
+def choose_download_pages(pages: list[dict[str, str]], entry_url: str, *, limit: int = 20) -> list[str]:
     """Ask the sub-agent which existing links lead to a gallery or download entry."""
-    catalog = pages[:40]
+    catalog = pages[:100]
     if not catalog:
         return []
     known = {item["url"] for item in catalog}
     answer = agent._run_codex(
-        "入口页面没有可直接下载的 JPEG/PNG。从下列已经出现的站内链接中，选出最可能进入图库、专辑、资源下载或图片列表的地址。"
-        "按优先顺序最多返回 4 个。page_urls 只能填写列表里的 url，不要发明地址，不要输出代码。"
+        "从已观察到的站内链接中，选择可通往更多专业图片的图库、专辑、栏目、教学资源目录或分页。即使本页已有图片，也应选择可扩展覆盖面的链接。"
+        "跳过登录、账户、订阅、条款和与采集无关的菜单。"
+        f"按优先顺序最多返回 {limit} 个。page_urls 只能填写列表里的 url，不要发明地址，不要输出代码。"
         "若这些链接都不像图片入口，page_urls 留空。\n"
         + json.dumps({"entry": entry_url, "links": catalog}, ensure_ascii=False),
         config_store._profile("agent")["sub_agent_model"], schema=agent.EXPLORE_SCHEMA)
@@ -364,42 +343,67 @@ def choose_download_pages(pages: list[dict[str, str]], entry_url: str) -> list[s
         absolute = urljoin(entry_url, raw.strip()).split("#", 1)[0]
         if absolute in known and absolute not in chosen:
             chosen.append(absolute)
-        if len(chosen) == 4:
+        if len(chosen) == limit:
             break
     return chosen
 
-_SECTION_TOKENS = ("gallery", "atlas", "category", "topics", "images", "栏目", "分类", "图库", "专辑")
+_SECTION_TOKENS = ("gallery", "atlas", "category", "topics", "images", "collections", "album", "plates", "image archive", "image index", "图谱", "栏目", "分类", "图库", "图集", "专辑", "相册", "图版")
 _NEXT_LABELS = {"next", "下一页", "下页", "nextpage"}
+_PAGE_KEYS = {"page", "pageno", "page_number", "pagenum", "pageindex", "offset", "start"}
 
 def _next_label(text: str) -> bool:
     return re.sub(r"[\s»›>]+", "", text or "").lower() in _NEXT_LABELS
 
-def _keyword_sections(pages: list[dict[str, str]]) -> list[str]:
-    chosen: list[str] = []
+_HTML_DOCUMENT = {".html", ".htm"}
+_INDEX_NAME = re.compile(r"(?:index|idx|menu)$", re.I)
+_NUMBERED_DOCUMENT = re.compile(r"([a-z][a-z_-]*?)\d+[a-z]?", re.I)
+
+
+def _keyword_sections(pages: list[dict[str, str]], entry_url: str) -> list[str]:
+    entry_path = PurePosixPath(urlparse(entry_url).path)
+    entry_folder = entry_path if urlparse(entry_url).path.endswith("/") else entry_path.parent
+    conventional = []
+    series: dict[tuple[PurePosixPath, str], list[str]] = {}
     for item in pages:
-        blob = f"{item.get('text') or ''} {urlparse(item.get('url') or '').path}".lower()
-        if any(token.lower() in blob for token in _SECTION_TOKENS) and item["url"] not in chosen:
-            chosen.append(item["url"])
-        if len(chosen) == 4:
-            break
-    return chosen
+        url = item["url"]
+        path = PurePosixPath(urlparse(url).path)
+        label = item["text"].lower()
+        if re.match(r"(?:return|back)\s+to\b", label):
+            continue
+        blob = f"{label} {path}".lower()
+        if any(token in blob for token in _SECTION_TOKENS):
+            conventional.append(url)
+        if path.suffix.lower() not in _HTML_DOCUMENT:
+            continue
+        if (path.parent != entry_folder and path.parent.is_relative_to(entry_folder)
+                and (_INDEX_NAME.search(path.stem) or path.stem.casefold() == path.parent.name.casefold())):
+            conventional.append(url)
+        if path.parent == entry_folder and (match := _NUMBERED_DOCUMENT.fullmatch(path.stem)):
+            series.setdefault((path.parent, match[1].casefold()), []).append(url)
+    # Several links with the same filename pattern are likely a collection of detail pages.
+    siblings = [url for urls in series.values() if len(urls) >= 2 for url in urls]
+    return list(dict.fromkeys([*conventional, *siblings]))
+
 
 def select_section_pages(raw_links: list[dict[str, str]], entry_url: str, hosts: set[str], *,
-                         skip: set[str] | None = None) -> list[str]:
+                         skip: set[str] | None = None, use_agent: bool = False) -> list[str]:
     """Pick gallery or category links that already appear on the page."""
     pages = _navigation_targets(raw_links, entry_url, hosts)
+    keyword_matches = [url for url in _keyword_sections(pages, entry_url) if not skip or url not in skip]
     if skip:
         pages = [item for item in pages if item["url"] not in skip]
-    if not pages:
-        return []
+    if not use_agent or not pages:
+        return keyword_matches
     try:
-        return choose_download_pages(pages, entry_url)
-    except ValueError:
-        return _keyword_sections(pages)
+        agent_matches = choose_download_pages(pages, entry_url)
+    except Exception:
+        agent_matches = []
+    return list(dict.fromkeys([*keyword_matches, *agent_matches]))
 
 def next_page_urls(raw_links: list[dict[str, str]], rel_next: str, base_url: str, hosts: set[str]) -> list[str]:
-    """Keep rel=next and visible next-page links on the same site."""
+    """Keep observed next or numbered links that use the same listing route."""
     found: list[str] = []
+    base = urlparse(base_url)
 
     def add(raw: str) -> None:
         if not raw:
@@ -414,8 +418,15 @@ def next_page_urls(raw_links: list[dict[str, str]], rel_next: str, base_url: str
 
     add(rel_next)
     for item in raw_links:
-        if _next_label(item.get("text") or ""):
-            add(item.get("href") or item.get("url") or "")
+        label = (item.get("text") or "").strip()
+        raw = item.get("href") or item.get("url") or ""
+        if _next_label(label):
+            add(raw)
+        elif label.isdecimal() and raw:
+            target = urlparse(urljoin(base_url, raw))
+            if target.path == base.path and any(key.lower() in _PAGE_KEYS and value.isdecimal()
+                                                for key, value in parse_qsl(target.query)):
+                add(raw)
     return found
 
 def explore_download_entries(page: bytes, content_type: str, final_url: str, hosts: set[str], fetch_document) -> tuple[list[str], bool]:
@@ -427,7 +438,7 @@ def explore_download_entries(page: bytes, content_type: str, final_url: str, hos
     images: list[str] = []
     visited = {final_url.split("#", 1)[0]}
     fetches = 0
-    while pending and fetches < agent.EXPLORE_FETCHES and len(images) < 40:
+    while pending and fetches < agent.EXPLORE_FETCHES and len(images) < 1000:
         try:
             chosen = choose_download_pages(pending, final_url)
         except ValueError:

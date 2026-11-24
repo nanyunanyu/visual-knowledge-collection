@@ -4,11 +4,12 @@ import hashlib
 import json
 import re
 import time
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
-from urllib.parse import urlparse
+from urllib.parse import urldefrag, urlparse
 from .errors import BusinessError
 from pydantic import BaseModel, Field
 from . import constants, fetch, agent, parsing, records, vision, discovery, workers
@@ -18,11 +19,23 @@ from .collection import ingest as collected_images
 from .repositories import vision as vision_store
 from .jobs import repository as jobs
 from . import settings as config_store
+from . import projects
 
 class SourceBatchInput(BaseModel):
     name: str = Field(default="", max_length=200)
     source_ids: list[str] = Field(min_length=1)
     target_images: int = Field(default=0, ge=0, le=1_000_000)
+    project_id: str = Field(default=projects.UNGROUPED_PROJECT_ID, min_length=1, max_length=80)
+
+
+def _fetch_with_retry(request):
+    for attempt in range(3):
+        try:
+            return request()
+        except Exception as exc:
+            if attempt == 2 or not fetch.is_transient_error(exc):
+                raise
+            time.sleep(0.5 * (attempt + 1))
 
 def list_batches():
     with storage.connect() as db:
@@ -30,36 +43,46 @@ def list_batches():
           SUM(CASE WHEN r.status='approved' THEN 1 ELSE 0 END) AS approved,
           SUM(CASE WHEN r.status='pending' THEN 1 ELSE 0 END) AS pending,
           SUM(CASE WHEN r.status='rejected' THEN 1 ELSE 0 END) AS rejected,
-          (SELECT kind FROM gallery_jobs WHERE batch_id=b.id) AS kind
-          FROM batches b LEFT JOIN records r ON r.batch_id=b.id
-          GROUP BY b.id ORDER BY b.created_at DESC""").fetchall()
+          (SELECT kind FROM gallery_jobs WHERE batch_id=b.id) AS kind,p.name AS project_name
+          FROM batches b LEFT JOIN records r ON r.batch_id=b.id LEFT JOIN projects p ON p.id=b.project_id
+          GROUP BY b.id,p.name ORDER BY b.created_at DESC""").fetchall()
     return [storage.row_dict(r) for r in rows]
 
+MAX_HTML_PAGES_PER_RUN = 120
+
+
 def _walk_html_candidates(page: bytes, content_type: str, final_url: str, hosts: set[str], extra_hosts: set[str],
-                         fetch_document) -> list[str]:
-    """Collect JPEG/PNG from the entry, its category links, and visible next pages."""
+                         fetch_document, *, checkpoint: dict[str, Any] | None = None
+                         ) -> tuple[list[str], dict[str, list[str]], list[str]]:
+    """Collect same-site images and return a resumable checkpoint when page-capped."""
     html_types = {"text/html", "application/xhtml+xml"}
-    pending = [final_url]
-    visited: set[str] = set()
+    entry = urldefrag(final_url).url
+    pending = deque(dict.fromkeys(checkpoint.get("pending", [])) if checkpoint else [entry])
+    visited: set[str] = set(checkpoint.get("visited", [])) if checkpoint else set()
     found: list[str] = []
-    entry = final_url.split("#", 1)[0]
-    sections_queued = False
+    errors: list[str] = []
+    deferred: list[str] = []
     pages = 0
-    while pending:
-        target = pending.pop(0)
+    while pending and pages < MAX_HTML_PAGES_PER_RUN:
+        target = pending.popleft()
         if target in visited:
             continue
-        visited.add(target)
-        if target == entry and pages == 0:
+        pages += 1
+        if target == entry and not visited:
             blob, mime, current = page, content_type, final_url
         else:
             try:
                 blob, mime, current = fetch_document(target)
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{target}: {exc}")
+                if fetch.is_transient_error(exc):
+                    deferred.append(target)
+                else:
+                    visited.add(target)
                 continue
+        visited.update((target, urldefrag(current).url))
         if mime not in html_types:
             continue
-        pages += 1
         found.extend(parsing._collect_html_images(blob, current, hosts, extra_hosts))
         parser = parsing._Links()
         try:
@@ -67,15 +90,17 @@ def _walk_html_candidates(page: bytes, content_type: str, final_url: str, hosts:
             parser.close()
         except Exception:
             parser = parsing._Links()
-        if not sections_queued and (target == entry or current.split("#", 1)[0] == entry):
-            sections_queued = True
-            for link in parsing.select_section_pages(parser.page_links, current, hosts | {urlparse(current).hostname or ""}):
-                if link not in visited and link not in pending:
-                    pending.append(link)
-        for link in parsing.next_page_urls(parser.page_links, parser.next, current, hosts | {urlparse(current).hostname or ""}):
-            if link not in visited and link not in pending:
+        navigation_scope = (hosts - extra_hosts) | {urlparse(final_url).hostname or "", urlparse(current).hostname or ""}
+        skip = visited | set(pending) | set(deferred)
+        sections = parsing.select_section_pages(parser.page_links, current, navigation_scope, skip=skip,
+                                                use_agent=(target == entry and checkpoint is None))
+        for link in [*parsing.next_page_urls(parser.page_links, parser.next, current, navigation_scope), *sections]:
+            if link not in skip:
                 pending.append(link)
-    return list(dict.fromkeys(found))
+                skip.add(link)
+    remaining = [*pending, *deferred]
+    state = {"pending": remaining, "visited": sorted(visited)} if remaining else {}
+    return list(dict.fromkeys(found)), state, errors
 
 def _source_task(batch_id: str, source_id: str):
     try:
@@ -103,12 +128,14 @@ def _source_task(batch_id: str, source_id: str):
         if hints:
             detail = f"获取方式提示：{acquisition}；按开放策略继续尝试采集。" + detail
         config_store._event(batch_id, source_id, "validation", "running", detail)
-        page, content_type, final_url = fetch._bounded_fetch(url, {host}, extra_hosts=extra_hosts, credentials=credentials, policy=policy)
+        page, content_type, final_url = _fetch_with_retry(
+            lambda: fetch._bounded_fetch(url, {host}, extra_hosts=extra_hosts, credentials=credentials, policy=policy))
         media_scope = {host} | extra_hosts
         summary = "入口页面已有 JPEG/PNG，直接采集"
 
         def fetch_document(target: str) -> tuple[bytes, str, str]:
-            return fetch._bounded_fetch(target, media_scope, extra_hosts=extra_hosts, credentials=credentials, policy=policy)
+            return _fetch_with_retry(lambda: fetch._bounded_fetch(
+                target, media_scope, extra_hosts=extra_hosts, credentials=credentials, policy=policy))
 
         def fetch_json(target: str) -> Any:
             blob, _, _ = fetch_document(target)
@@ -117,15 +144,64 @@ def _source_task(batch_id: str, source_id: str):
         json_types = {"application/json", "application/ld+json", "text/json"}
         xml_types = {"application/xml", "text/xml", "application/rss+xml", "application/atom+xml"}
         html_types = {"text/html", "application/xhtml+xml"}
+        partial_scan = False
+        checkpoint = {}
+        saved = {}
+        resuming_html = False
+
+        def save_checkpoint(state):
+            if state:
+                saved["crawl_checkpoint"] = state
+            elif "crawl_checkpoint" in saved:
+                saved.pop("crawl_checkpoint")
+            else:
+                return
+            with storage.connect() as db:
+                serialized = json.dumps(saved, ensure_ascii=False) if saved else ""
+                db.execute("UPDATE batch_sources SET adapter_json=?,updated_at=? WHERE batch_id=? AND source_id=?",
+                           (serialized, storage.now(), batch_id, source_id))
+
         if content_type in html_types:
-            direct = parsing._collect_html_images(page, final_url, media_scope, extra_hosts)
-            candidates = _walk_html_candidates(page, content_type, final_url, media_scope, extra_hosts, fetch_document) if direct else []
+            with storage.connect() as db:
+                raw = db.execute("SELECT adapter_json FROM batch_sources WHERE batch_id=? AND source_id=?",
+                                 (batch_id, source_id)).fetchone()[0]
+            try:
+                saved = json.loads(raw) if raw else {}
+            except (TypeError, json.JSONDecodeError):
+                saved = {}
+            if not isinstance(saved, dict):
+                saved = {}
+            previous = saved.get("crawl_checkpoint")
+            resuming_html = isinstance(previous, dict) and bool(previous.get("pending"))
+            candidates, checkpoint, page_errors = _walk_html_candidates(
+                page, content_type, final_url, media_scope, extra_hosts, fetch_document,
+                checkpoint=previous if resuming_html else None)
+            partial_scan = bool(checkpoint.get("pending"))
+            if page_errors:
+                config_store._event(batch_id, source_id, "validation", "warning",
+                                    f"{len(page_errors)} 个栏目访问失败。首个错误：{page_errors[0]}", source_status="running")
         elif content_type in xml_types:
             candidates = parsing._collect_sitemap(page, final_url, media_scope, extra_hosts)
         elif content_type in json_types:
             candidates = []
         else:
             config_store._event(batch_id, source_id, "collect", "partial", f"来源内容类型暂不支持自动抽取：{content_type}；已记录，可人工适配")
+            return
+        if not candidates and partial_scan:
+            save_checkpoint(checkpoint)
+            config_store._event(batch_id, source_id, "collect", "partial",
+                                "已保存栏目扫描断点；本轮尚未发现图片，点击继续采集后会接着访问剩余页面。",
+                                source_status="partial")
+            return
+        if not candidates and resuming_html:
+            save_checkpoint({})
+            with storage.connect() as db:
+                count = db.execute("SELECT collected_count FROM batch_sources WHERE batch_id=? AND source_id=?",
+                                   (batch_id, source_id)).fetchone()[0]
+            if count:
+                discovery.register_legacy_source(source_id, url)
+            config_store._event(batch_id, source_id, "complete", "succeeded" if count else "no_images",
+                                f"栏目扫描结束，最后一轮无新增。批次已入库 {count} 张。")
             return
         if not candidates:
             try:
@@ -167,9 +243,7 @@ def _source_task(batch_id: str, source_id: str):
                 candidates = rendered
         if not candidates:
             raise ValueError("已探寻站内链接，仍没有可下载的 JPEG/PNG" if looked_further else "入口页面没有可下载的 JPEG/PNG")
-        sampled = parsing.thin_numbered_series(candidates)
-        series_skipped = len(candidates) - len(sampled)
-        candidates = sampled
+        candidates = parsing.thin_numbered_series(candidates)
         config_store._event(batch_id, source_id, "validation", "succeeded", f"发现 {len(candidates)} 个图片候选", source_status="running")
         settings = vision.model_settings()
         source_subjects = [subject for subject in constants.VISION_CATEGORIES if subject in source["disciplines"]]
@@ -193,8 +267,8 @@ def _source_task(batch_id: str, source_id: str):
                 return
             time.sleep(0.4)
             try:
-                blob, mime, resolved = fetch._bounded_fetch(image_url, media_scope, image_limit,
-                                                      extra_hosts=extra_hosts, credentials=credentials, policy=policy)
+                blob, mime, resolved = _fetch_with_retry(lambda: fetch._bounded_fetch(
+                    image_url, media_scope, image_limit, extra_hosts=extra_hosts, credentials=credentials, policy=policy))
                 if mime not in {"image/jpeg","image/png"}:
                     skipped += 1
                     continue
@@ -246,7 +320,6 @@ def _source_task(batch_id: str, source_id: str):
                     workers.auto_vision(db, batch_id=batch_id, source_id=source_id, record_id=record_id)
                     db.commit()
                     accepted += 1
-                    streak = 0
             except BusinessError as exc:
                 if not vision._empty_stream(exc):
                     raise
@@ -262,20 +335,31 @@ def _source_task(batch_id: str, source_id: str):
                 skipped += 1
                 continue
         with storage.connect() as db:
-            duplicate_total = db.execute("SELECT duplicate_count FROM batch_sources WHERE batch_id=? AND source_id=?",(batch_id,source_id)).fetchone()[0]
+            collected_total, duplicate_total = db.execute("SELECT collected_count,duplicate_count FROM batch_sources WHERE batch_id=? AND source_id=?",
+                                                          (batch_id, source_id)).fetchone()
+            target_met = target_met or storage.image_target_reached(db, batch_id)
+        save_checkpoint(checkpoint if not target_met else {})
+        if partial_scan and not target_met:
+            config_store._event(
+                batch_id, source_id, "collect", "partial",
+                f"本轮新增 {accepted} 张，重复跳过 {duplicate_total} 张，相关性未通过 {unrelated} 张，其他跳过 {skipped} 张；栏目扫描尚有未访问页面，已保存断点，可点击继续采集。",
+                source_status="partial",
+            )
+            return
         resolution_note = ""
         if below_resolution and minimum_resolution:
             long_edge, short_edge = minimum_resolution
             resolution_note = f"，低于 {long_edge}×{short_edge} 分辨率跳过 {below_resolution} 张"
-        if accepted == 0 and duplicate_total == 0 and not target_met:
+        if not collected_total and not duplicate_total and not target_met:
             if vision_empty and not unrelated:
                 raise ValueError("视觉识别失败：模型返回的事件流没有可用内容")
             raise ValueError(f"没有图片符合采集条件（相关性未通过 {unrelated} 张，其他跳过 {skipped} 张，拒绝访问 {denied} 张{resolution_note}）")
         stop_note = "，达到批次图片目标后停止" if target_met else ""
-        series_note = f"，连续切片抽样跳过 {series_skipped} 张" if series_skipped else ""
-        config_store._event(batch_id,source_id,"collect","succeeded",f"新增 {accepted} 张，重复跳过 {duplicate_total} 张，相关性未通过 {unrelated} 张，其他跳过 {skipped} 张，拒绝访问 {denied} 张{resolution_note}{series_note}{stop_note}", source_status="running")
+        result = "succeeded" if collected_total else "skipped" if target_met else "no_images"
+        details = f"新增 {accepted} 张，重复跳过 {duplicate_total} 张，相关性未通过 {unrelated} 张，其他跳过 {skipped} 张，拒绝访问 {denied} 张{resolution_note}{stop_note}"
+        config_store._event(batch_id, source_id, "collect", "succeeded", details, source_status="running")
         discovery.register_legacy_source(source_id, url)
-        config_store._event(batch_id,source_id,"complete","succeeded",summary)
+        config_store._event(batch_id, source_id, "complete", result, summary if result == "succeeded" else details)
     except Exception as exc:
         config_store._event(batch_id,source_id,"failed","failed",str(exc.detail) if isinstance(exc, BusinessError) else str(exc))
     finally:
@@ -283,7 +367,11 @@ def _source_task(batch_id: str, source_id: str):
             db.lock(f"batch:{batch_id}")
             pending=db.execute("SELECT COUNT(*) FROM batch_sources WHERE batch_id=? AND status IN ('queued','running')",(batch_id,)).fetchone()[0]
             failures=db.execute("SELECT COUNT(*) FROM batch_sources WHERE batch_id=? AND status='failed'",(batch_id,)).fetchone()[0]
-            db.execute("UPDATE batches SET status=CASE WHEN status='cancelled' THEN status ELSE ? END WHERE id=?",("running" if pending else ("completed_with_errors" if failures else "completed"),batch_id)); db.commit()
+            partial = db.execute("SELECT 1 FROM batch_sources WHERE batch_id=? AND status='partial'", (batch_id,)).fetchone()
+            statuses = {row[0] for row in db.execute("SELECT DISTINCT status FROM batch_sources WHERE batch_id=?", (batch_id,))}
+            result = ("running" if pending else "completed_with_errors" if failures else "partial" if partial
+                      else "no_images" if statuses == {"no_images"} else "completed")
+            db.execute("UPDATE batches SET status=? WHERE id=? AND status!='cancelled'", (result, batch_id))
 
 def create_source_batch(payload: SourceBatchInput):
     ids = sorted(set(payload.source_ids))
@@ -300,8 +388,9 @@ def create_source_batch(payload: SourceBatchInput):
         for source_id in ids:
             discovery.check_manual_source(db, source_id)
         batch_id=str(uuid4()); name=payload.name.strip() or f"采集批次 {datetime.now().strftime('%Y%m%d-%H%M%S')}"
-        db.execute("INSERT INTO batches(id,name,created_at,source_name,status,target_images) VALUES(?,?,?,?,?,?)",
-                   (batch_id,name,storage.now(),f"手动选择 {len(ids)} 个来源","queued",payload.target_images))
+        project_id = projects.require_project(db, payload.project_id)
+        db.execute("INSERT INTO batches(id,name,created_at,source_name,status,target_images,project_id) VALUES(?,?,?,?,?,?,?)",
+                   (batch_id,name,storage.now(),f"手动选择 {len(ids)} 个来源","queued",payload.target_images,project_id))
         db.executemany("INSERT INTO batch_sources(id,batch_id,source_id,updated_at) VALUES(?,?,?,?)",
                        ((str(uuid4()),batch_id,source_id,storage.now()) for source_id in ids))
         workers.submit(db, "manual_dispatch", scope=f"collect:{batch_id}", batch_id=batch_id)
@@ -338,22 +427,14 @@ def _dispatch_batch(batch_id: str):
                 rows = [by_id[sid] for sid in dict.fromkeys([*order, *by_id])]
             config_store._event(batch_id,None,"dispatch","succeeded",plan.get("summary","主 Agent 已安排来源子任务"))
         except Exception as exc:
-            detail=f"主 Agent 调度失败：{exc}"
-            config_store._event(batch_id,None,"dispatch","failed",detail)
-            with storage.connect() as db:
-                failed_ids = [row["source_id"] for row in rows]
-                placeholders = ",".join("?" for _ in failed_ids)
-                db.execute(f"UPDATE batch_sources SET status='failed',stage='dispatch',error=?,updated_at=? WHERE batch_id=? AND status='queued' AND source_id IN ({placeholders})",
-                           (config_store._redact_secrets(detail)[:2000],storage.now(),batch_id,*failed_ids))
-                db.commit()
-            continue
+            config_store._event(batch_id, None, "dispatch", "warning", f"主 Agent 调度不可用，按目录顺序继续：{exc}")
         for row in rows:
             with storage.connect() as db:
                 current = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
                 if not current or current[0] == "cancelled":
                     return
                 if storage.image_target_reached(db, batch_id):
-                    db.execute("""UPDATE batch_sources SET status='succeeded',stage='complete',progress=100,
+                    db.execute("""UPDATE batch_sources SET status='skipped',stage='complete',progress=100,
                         error='已达到批次图片目标，未再采集',updated_at=? WHERE batch_id=? AND status='queued'""",
                                (storage.now(), batch_id))
                     db.commit()
@@ -366,7 +447,9 @@ def _dispatch_batch(batch_id: str):
             _source_task(batch_id, row["source_id"])
     with storage.connect() as db:
         db.execute("""UPDATE batches SET status=CASE WHEN EXISTS (SELECT 1 FROM batch_sources
-            WHERE batch_id=batches.id AND status='failed') THEN 'completed_with_errors' ELSE 'completed' END
+            WHERE batch_id=batches.id AND status='failed') THEN 'completed_with_errors'
+            WHEN EXISTS (SELECT 1 FROM batch_sources WHERE batch_id=batches.id AND status='partial') THEN 'partial'
+            ELSE 'completed' END
             WHERE id=? AND status='running' AND NOT EXISTS (SELECT 1 FROM batch_sources
             WHERE batch_id=batches.id AND status IN ('queued','running'))""", (batch_id,))
 
@@ -474,7 +557,7 @@ def retry_source(batch_id: str,source_id: str):
             raise BusinessError(409, "请等待图文审核批量 AI 处理结束后再重试来源")
         row=db.execute("SELECT status FROM batch_sources WHERE batch_id=? AND source_id=?",(batch_id,source_id)).fetchone()
         if not row: raise BusinessError(404,"未找到该批次来源")
-        if row["status"]!="failed": raise BusinessError(409,"只有失败的来源任务可以重试")
+        if row["status"] not in {"failed", "partial"}: raise BusinessError(409,"只有失败或待继续的来源任务可以重试")
         if not db.execute("SELECT 1 FROM sources WHERE id=? AND deleted_at=''", (source_id,)).fetchone():
             raise BusinessError(409,"该来源已从目录删除，无法重试")
         discovery.check_manual_source(db, source_id)
