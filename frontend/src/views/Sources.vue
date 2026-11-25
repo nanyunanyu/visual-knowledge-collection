@@ -32,17 +32,60 @@ const editOpen = ref(false), editing = ref<Data | null>(null), editForm = ref({ 
 const router = useRouter();
 const galleryOpen = ref(false), galleryRow = ref<Data | null>(null), galleryBusy = ref(false);
 const gallerySubjects = ref<string[]>([]), gallerySubject = ref("");
+const adapterData = ref<Data | null>(null), adapterLoading = ref(false), selectedVersion = ref<number | null>(null);
 const galleryLabels: Record<string, string> = { legacy: "待验证", testing: "验证中", validated: "已验证", ready: "可续采", failed: "需检查", alias: "已合并" };
 const resultLabels: Record<string, string> = { succeeded: "已入库", partial: "可从断点继续", failed: "失败", no_images: "无新增" };
 const canResume = computed(() => ["ready", "validated"].includes(galleryRow.value?.gallery?.state));
+const activeAdapter = computed(() => {
+  const versions = (adapterData.value?.versions || []) as Data[];
+  return versions.find(v => v.version === selectedVersion.value) || adapterData.value?.current || null;
+});
 function canResumeRow(row: Data) { return ["ready", "validated"].includes(row.gallery?.state); }
+async function loadAdapter(sourceId: string) {
+  adapterLoading.value = true;
+  adapterData.value = null;
+  selectedVersion.value = null;
+  try {
+    const res = await api<Data>(`/sources/${encodeURIComponent(sourceId)}/adapter`);
+    adapterData.value = res;
+    selectedVersion.value = res.current?.version || null;
+  } catch {
+    adapterData.value = null;
+  } finally {
+    adapterLoading.value = false;
+  }
+}
 async function openGallery(row: Data) {
   galleryRow.value = row;
   gallerySubject.value = row.gallery?.subject || "";
   galleryOpen.value = true;
+  if (row.gallery?.adapter_version) void loadAdapter(row.id);
+  else { adapterData.value = null; selectedVersion.value = null; }
   if (!row.gallery || gallerySubjects.value.length) return;
   try { gallerySubjects.value = (await api("/settings/discovery")).subjects; }
   catch (e) { ElMessage.error((e as Error).message); }
+}
+async function toggleAdapterEnabled() {
+  if (!galleryRow.value || !adapterData.value?.current || galleryBusy.value) return;
+  const next = !adapterData.value.current.enabled;
+  galleryBusy.value = true;
+  try {
+    await api(`/sources/${encodeURIComponent(galleryRow.value.id)}/adapter`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: next, reason: next ? "" : "人工在来源台账停用" }),
+    });
+    ElMessage.success(next ? "已启用当前采集脚本" : "已停用当前采集脚本");
+    await Promise.all([loadAdapter(galleryRow.value.id), load()]);
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { galleryBusy.value = false; }
+}
+async function copyScript(code: string) {
+  try {
+    await navigator.clipboard.writeText(code);
+    ElMessage.success("脚本代码已复制");
+  } catch {
+    ElMessage.error("无法复制到剪贴板");
+  }
 }
 async function queueGallery(revalidate: boolean) {
   if (!galleryRow.value || galleryBusy.value) return;
@@ -165,7 +208,8 @@ onBeforeUnmount(() => { ++loadRequest; });
     <div class="gallery-entry" @click="openGallery(row)">
       <div class="gallery-cell">
         <button type="button" class="gallery-status">{{ row.gallery ? (galleryLabels[row.gallery.state] || row.gallery.state) : '目录候选' }}</button>
-        <el-button v-if="canResumeRow(row)" size="small" type="primary" :disabled="!!row.gallery.active" @click.stop="resumeRow(row)">续采</el-button>
+        <el-tag v-if="row.gallery?.adapter_kind === 'python_script'" size="small" :type="row.gallery.adapter_enabled === false ? 'danger' : 'info'">{{ row.gallery.adapter_enabled === false ? '脚本已停用' : `脚本 v${row.gallery.adapter_version}` }}</el-tag>
+        <el-button v-if="canResumeRow(row)" size="small" type="primary" :disabled="!!row.gallery.active || row.gallery.adapter_enabled === false" @click.stop="resumeRow(row)">续采</el-button>
       </div>
       <div class="muted" v-if="row.gallery?.active">任务运行中或排队中</div>
       <div class="muted" v-else-if="row.gallery?.paused">定期续采已暂停</div>
@@ -204,9 +248,27 @@ onBeforeUnmount(() => { ++loadRequest; });
       <el-table-column label="判定" width="100"><template #default="{ row }">{{ row.status === 'pass' ? '通过' : '未通过' }}</template></el-table-column>
       <el-table-column prop="reason" label="验证依据" min-width="180" />
     </el-table>
+    <div v-if="galleryRow.gallery.adapter_version" v-loading="adapterLoading" class="adapter-box">
+      <div class="adapter-head">
+        <strong>采集脚本与策略</strong>
+        <div class="adapter-actions">
+          <el-select v-if="(adapterData?.versions?.length || 0) > 1" v-model="selectedVersion" size="small" style="width:110px">
+            <el-option v-for="ver in (adapterData?.versions || [])" :key="ver.version" :label="`v${ver.version}`" :value="ver.version" />
+          </el-select>
+          <el-tag v-if="adapterData?.current" size="small" :type="adapterData.current.enabled ? 'success' : 'danger'">{{ adapterData.current.enabled ? '已启用' : '已停用' }}</el-tag>
+          <el-button v-if="adapterData?.current" size="small" :type="adapterData.current.enabled ? 'danger' : 'primary'" plain :loading="galleryBusy" @click="toggleAdapterEnabled">{{ adapterData.current.enabled ? '停用脚本' : '启用脚本' }}</el-button>
+        </div>
+      </div>
+      <p v-if="activeAdapter?.strategy_summary" class="muted">{{ activeAdapter.strategy_summary }}</p>
+      <p v-if="activeAdapter?.disabled_reason" class="muted">停用说明：{{ activeAdapter.disabled_reason }}</p>
+      <div v-if="activeAdapter?.script_code" class="script-wrap">
+        <div class="script-bar"><span class="muted">Python/Playwright 脚本（v{{ activeAdapter.version }}）</span><el-button link type="primary" size="small" @click="copyScript(activeAdapter.script_code)">复制脚本</el-button></div>
+        <pre class="script-code"><code>{{ activeAdapter.script_code }}</code></pre>
+      </div>
+    </div>
     <el-form v-if="galleryRow.gallery.state !== 'alias'" label-position="top" class="gallery-validation">
       <el-form-item label="重新验证使用的学科">
-        <el-select v-model="gallerySubject" filterable placeholder="选择学科">
+        <el-select v-model="gallerySubject" filterable placeholder="选择学科（可选）" clearable>
           <el-option v-for="subject in gallerySubjects" :key="subject" :value="subject" :label="subject" />
         </el-select>
       </el-form-item>
@@ -215,8 +277,8 @@ onBeforeUnmount(() => { ++loadRequest; });
   <template #footer>
     <el-button @click="galleryOpen = false">关闭</el-button>
     <el-button v-if="canResume" :loading="galleryBusy" @click="toggleGallery">{{ galleryRow?.gallery.paused ? '恢复定期续采' : '暂停定期续采' }}</el-button>
-    <el-button v-if="galleryRow?.gallery && galleryRow.gallery.state !== 'alias'" :disabled="!gallerySubject || galleryRow.gallery.active" :loading="galleryBusy" @click="queueGallery(true)">重新验证</el-button>
-    <el-button v-if="canResume" type="primary" :disabled="galleryRow?.gallery.active" :loading="galleryBusy" @click="queueGallery(false)">立即续采</el-button>
+    <el-button v-if="galleryRow?.gallery && galleryRow.gallery.state !== 'alias'" :disabled="galleryRow.gallery.active" :loading="galleryBusy" @click="queueGallery(true)">重新验证</el-button>
+    <el-button v-if="canResume" type="primary" :disabled="galleryRow?.gallery.active || adapterData?.current?.enabled === false" :loading="galleryBusy" @click="queueGallery(false)">立即续采</el-button>
   </template>
 </el-dialog>
 </template>
@@ -242,5 +304,11 @@ onBeforeUnmount(() => { ++loadRequest; });
 .gallery-validation { margin-top: 12px; }
 .history-count{margin-left:8px;font-weight:600}.muted{font-size:12px}.field-help{font-size:12px;color:var(--el-text-color-secondary);margin-top:4px}
 .gallery-entry{cursor:pointer}.gallery-cell{display:flex;align-items:center;gap:8px}.gallery-status{border:0;background:transparent;padding:4px 0;color:var(--el-color-primary);cursor:pointer;font:inherit;text-align:left}.gallery-status:hover{text-decoration:underline}
+.adapter-box{margin-top:14px;padding:12px;border:1px solid var(--el-border-color-light);border-radius:8px;background:var(--el-fill-color-lighter)}
+.adapter-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+.adapter-actions{display:flex;align-items:center;gap:8px}
+.script-wrap{margin-top:8px}
+.script-bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}
+.script-code{margin:0;padding:10px;max-height:260px;overflow:auto;border-radius:6px;background:#101824;color:#e4edf7;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
 @media(max-width:800px) { .catalog-search { width:100%; } .catalog-filter { flex:1 1 105px; } .catalog-actions { margin-left:0; } }
 </style>

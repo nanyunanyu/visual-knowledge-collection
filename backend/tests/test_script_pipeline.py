@@ -1,0 +1,304 @@
+import importlib.util
+import io
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from threading import Event
+
+import pytest
+from PIL import Image
+
+from test_app import VISION_RELATED, _png_bytes, backend, client, collector_vision, isolated_collector_db
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "backend"))
+
+from app.collection import gallery as gallery_engine, manual, probe_mcp, runs, sandbox, script_author  # noqa: E402
+from sandbox_runner import executor, probes  # noqa: E402
+
+
+def _load_egress_proxy():
+    spec = importlib.util.spec_from_file_location("egress_proxy", ROOT / "deploy" / "egress_proxy.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _solid_png_bytes(width=480, height=320, color=(40, 120, 200)):
+    buf = io.BytesIO()
+    img = Image.effect_noise((width, height), 45).convert("RGB")
+    img.putpixel((0, 0), color)
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_egress_proxy_blocks_private_internal_and_rebinding_targets():
+    proxy = _load_egress_proxy()
+
+    for bad_host, bad_port in [
+        ("localhost", 80),
+        ("postgres", 5432),
+        ("redis", 6379),
+        ("api", 8001),
+        ("127.0.0.1", 80),
+        ("10.0.0.5", 443),
+        ("192.168.1.9", 443),
+        ("169.254.169.254", 80),
+        ("::1", 443),
+        ("service.internal", 80),
+        ("example.org", 5432),
+    ]:
+        with pytest.raises(proxy.ProxyBlockedError):
+            proxy.validate_and_resolve(bad_host, bad_port, resolver=lambda h, p, **_: [(0, 0, 0, "", ("127.0.0.1", p))])
+
+    # Domain resolving only to private IP must be rejected; mixed DNS keeps only global IP.
+    with pytest.raises(proxy.ProxyBlockedError):
+        proxy.validate_and_resolve("rebind.example", 443, resolver=lambda *a, **kw: [(0, 0, 0, "", ("10.1.2.3", 443))])
+
+    host, addrs = proxy.validate_and_resolve(
+        "public.example",
+        443,
+        resolver=lambda *a, **kw: [(0, 0, 0, "", ("10.0.0.1", 443)), (0, 0, 0, "", ("93.184.216.34", 443))],
+    )
+    assert host == "public.example" and addrs == ["93.184.216.34"]
+
+
+def test_sandbox_executor_strips_secrets_and_blocks_artifact_traversal(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://secret/db")
+    monkeypatch.setenv("AGENT_API_KEY", "sk-secret-agent")
+    monkeypatch.setenv("VISION_API_KEY", "sk-secret-vision")
+    monkeypatch.setenv("CELERY_BROKER_URL", "redis://secret/0")
+
+    script = """
+import os
+from pathlib import Path
+
+def collect(ctx):
+    print("debug noise that should not break jsonl")
+    leaked = {k: os.environ.get(k) for k in ("DATABASE_URL", "AGENT_API_KEY", "VISION_API_KEY", "CELERY_BROKER_URL")}
+    out = Path(ctx["artifacts_dir"]) / "sample.png"
+    out.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n")
+    yield {"event": "page", "url": ctx["entry_url"], "cursor": "p2"}
+    yield {"event": "item", "image_url": "https://bioart.example/api/files/1", "local_file": "sample.png", "title": str(leaked)}
+    yield {"event": "item", "image_url": "https://bioart.example/api/files/2", "local_file": "../../etc/passwd"}
+    yield {"event": "done", "next_cursor": "p2", "exhausted": False}
+"""
+    res = executor.run_collection_script(
+        script,
+        entry_url="https://bioart.example/",
+        mode="collect",
+        verify_trial_samples=False,
+    )
+    assert res["ok"] is True
+    assert res["item_count"] == 2
+    items = [ev for ev in res["events"] if ev.get("event") == "item"]
+    assert items[0]["title"] == "{'DATABASE_URL': None, 'AGENT_API_KEY': None, 'VISION_API_KEY': None, 'CELERY_BROKER_URL': None}"
+    assert "artifact_b64" in items[0]
+    assert "artifact_error" in items[1] and "artifact_b64" not in items[1]
+    assert res["done"] == {"event": "done", "next_cursor": "p2", "exhausted": False}
+
+    with pytest.raises(executor.ScriptValidationError):
+        executor.validate_script_source("x = 1")
+
+
+def test_probe_mcp_session_and_stdio_roundtrip(tmp_path, monkeypatch):
+    png = _solid_png_bytes()
+    monkeypatch.setattr(sandbox, "probe_http", lambda url, **kwargs: {"url": url, "status": 200, "content_type": "text/html"})
+    monkeypatch.setattr(sandbox, "probe_browser", lambda url, **kwargs: {"url": url, "xhr_requests": [{"url": url + "api/list"}], "images": []})
+    monkeypatch.setattr(
+        sandbox,
+        "run_script",
+        lambda code, **kwargs: {
+            "ok": True,
+            "timed_out": False,
+            "returncode": 0,
+            "item_count": 1,
+            "page_count": 1,
+            "errors": [],
+            "gates": [],
+            "done": {"event": "done", "next_cursor": "", "exhausted": True},
+            "trial_checks": [{"image_url": "https://atlas.example/api/img/1", "valid": True, "width": 480, "height": 320}],
+            "events": [{"event": "item", "image_url": "https://atlas.example/api/img/1"}],
+            "stdout": "",
+            "stderr": "",
+        },
+    )
+
+    state_file = tmp_path / "probe_state.json"
+    session = probe_mcp.ProbeSession(
+        entry_url="https://atlas.example/",
+        state_file=state_file,
+        credentials={"headers": {"Authorization": "Bearer secret"}, "cookies": "sid=xyz"},
+    )
+    stdin_payload = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "probe_browser", "arguments": {"url": "https://atlas.example/"}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "test_collector_script", "arguments": {"script_code": "def collect(ctx):\n yield {'event':'item'}\n", "entry_url": "https://atlas.example/"}}}),
+    ]) + "\n"
+
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin_payload))
+    monkeypatch.setattr(sys, "stdout", out)
+    probe_mcp.serve_stdio(session)
+
+    replies = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    assert [r["id"] for r in replies] == [1, 2, 3, 4]
+    assert len(replies[1]["result"]["tools"]) == 3
+    assert replies[2]["result"]["isError"] is False
+    assert replies[3]["result"]["isError"] is False
+    assert session.state["probe_calls"] == 1
+    assert session.state["test_calls"] == 1
+    assert session.state["last_passing_sha256"]
+    assert "secret" not in state_file.read_text(encoding="utf-8")
+
+
+def test_responses_authoring_fallback_runs_multi_turn_tool_calls(isolated_collector_db, monkeypatch):
+    monkeypatch.setenv("AGENT_API_KEY", "agent-key")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-model")
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setattr(sandbox, "probe_http", lambda url, **kwargs: {"url": url, "status": 200, "html_digest": "<div>gallery</div>"})
+
+    calls = []
+
+    def fake_provider(url, api_key, action, body, *, timeout):
+        calls.append(body)
+        if len(calls) == 1:
+            return {
+                "status": "completed",
+                "output": [{"type": "function_call", "call_id": "call-1", "name": "probe_http", "arguments": json.dumps({"url": "https://bioart.example/"})}],
+            }
+        return {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps({
+                "status": "ready",
+                "strategy_summary": "静态列表",
+                "script_code": "def collect(ctx):\n    yield {'event': 'done', 'next_cursor': '', 'exhausted': True}\n",
+                "media_hosts": ["bioart.example"],
+                "notes": "",
+            })}]}],
+        }
+
+    monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", fake_provider)
+    answer, state = backend.infrastructure.agent.run_authoring_agent(
+        "probe",
+        "sub-model",
+        entry_url="https://bioart.example/",
+    )
+    assert len(calls) == 2
+    assert answer["status"] == "ready"
+    assert state["probe_calls"] == 1
+
+
+def test_unified_script_pipeline_covers_manual_extensionless_images_and_adapter_toggle(isolated_collector_db, collector_vision, monkeypatch):
+    monkeypatch.setenv("AGENT_API_KEY", "agent-key")
+    monkeypatch.setenv("AGENT_MAIN_MODEL", "main-model")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-model")
+
+    url = "https://bioart.example/discover"
+    img1 = "https://bioart.example/api/bioarts/10/files/100"
+    img2 = "https://bioart.example/api/bioarts/11/files/101"
+    img3 = "https://bioart.example/api/bioarts/12/files/102"
+    png_1 = _solid_png_bytes(color=(10, 20, 30))
+    png_2 = _solid_png_bytes(color=(40, 50, 60))
+    png_3 = _solid_png_bytes(color=(70, 80, 90))
+
+    script_v1 = """
+def collect(ctx):
+    yield {"event": "page", "url": ctx["entry_url"], "cursor": "page=2"}
+    yield {"event": "item", "image_url": "https://bioart.example/api/bioarts/10/files/100", "stable_id": "10", "title": "细胞膜示意图", "description": "展示磷脂双分子层与跨膜蛋白通道结构。"}
+    yield {"event": "item", "image_url": "https://bioart.example/api/bioarts/11/files/101", "stable_id": "11", "title": "线粒体结构", "description": "展示内膜嵴与基质酶分布。"}
+    yield {"event": "done", "next_cursor": "", "exhausted": True}
+"""
+    script_v2 = """
+def collect(ctx):
+    yield {"event": "page", "url": ctx["entry_url"], "cursor": ""}
+    yield {"event": "item", "image_url": "https://bioart.example/api/bioarts/12/files/102", "stable_id": "12", "title": "高尔基体", "description": "囊泡转运示意图。"}
+    yield {"event": "done", "next_cursor": "", "exhausted": True}
+"""
+
+    author_calls = []
+
+    def fake_author(prompt, model, *, entry_url, credentials=None, timeout_seconds=300):
+        author_calls.append(entry_url)
+        code = script_v1 if len(author_calls) == 1 else script_v2
+        return (
+            {
+                "status": "ready",
+                "strategy_summary": f"BioArt RSC 解析 v{len(author_calls)}",
+                "script_code": code,
+                "media_hosts": ["bioart.example"],
+                "notes": "",
+            },
+            {"probe_calls": 2, "test_calls": 1},
+        )
+
+    media_blobs = {img1: png_1, img2: png_2, img3: png_3}
+    fetched_media = []
+
+    def fake_probe_http(target, **kwargs):
+        return {"url": target, "final_url": target, "status": 200, "content_type": "text/html", "links": [], "html_digest": ""}
+
+    def fake_fetch_media(target, **kwargs):
+        fetched_media.append(target)
+        return media_blobs[target], "image/png", target
+
+    monkeypatch.setattr(backend.infrastructure.fetch.socket, "getaddrinfo", lambda host, port, **_kw: [(0, 0, 0, "", ("93.184.216.34", port or 443))])
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", fake_author)
+    monkeypatch.setattr(sandbox, "probe_http", fake_probe_http)
+    monkeypatch.setattr(sandbox, "fetch_media", fake_fetch_media)
+    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *a, **kw: {"source_order": [], "summary": "ok"})
+
+    # 1. Paste a new URL in a manual batch -> triggers sniffing + script authoring + trial + full collection.
+    created = client.post("/api/v1/batches", json={"kind": "manual", "urls": [url]})
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["id"]
+    with backend.db.connect() as db:
+        source_id = db.execute("SELECT source_id FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0]
+    manual._source_task(batch_id, source_id)
+
+    detail = client.get(f"/api/v1/batches/{batch_id}/sources").json()
+    assert detail["status"] == "completed", detail
+    assert detail["sources"][0]["collected_count"] == 2
+    assert len(author_calls) == 1
+    assert any(event["stage"] == "sniff" for event in detail["events"])
+    assert any(event["stage"] == "sandbox" for event in detail["events"])
+
+    # Verify adapter inspection endpoint exposes script and strategy.
+    adapter_resp = client.get(f"/api/v1/sources/{source_id}/adapter")
+    assert adapter_resp.status_code == 200, adapter_resp.text
+    adapter_json = adapter_resp.json()
+    assert adapter_json["adapter_version"] == 1
+    assert adapter_json["current"]["kind"] == "python_script"
+    assert adapter_json["current"]["enabled"] is True
+    assert "BioArt RSC" in adapter_json["current"]["strategy_summary"]
+    assert "def collect(ctx):" in adapter_json["current"]["script_code"]
+
+    # 2. Incremental run replays v1 without calling sub-agent again and skips seen items.
+    fetched_media.clear()
+    inc_resp = client.post(f"/api/v1/sources/{source_id}/run", json={})
+    assert inc_resp.status_code == 202, inc_resp.text
+    assert runs.work_once(Event())
+    assert len(author_calls) == 1
+    assert fetched_media == []
+    assert client.get(f"/api/v1/batches/{inc_resp.json()['id']}/sources").json()["status"] == "no_images"
+
+    # 3. Disabling the script prevents scheduling/running until re-enabled.
+    disabled = client.patch(f"/api/v1/sources/{source_id}/adapter", json={"enabled": False, "reason": "人工停用检查"})
+    assert disabled.status_code == 200 and disabled.json()["enabled"] is False
+    blocked = client.post(f"/api/v1/sources/{source_id}/run", json={})
+    assert blocked.status_code == 409 and "停用" in blocked.json()["detail"]
+
+    reenabled = client.patch(f"/api/v1/sources/{source_id}/adapter", json={"enabled": True})
+    assert reenabled.status_code == 200 and reenabled.json()["enabled"] is True
+
+    # 4. Revalidate generates v2 script and collects new image without extension.
+    reval = client.post(f"/api/v1/sources/{source_id}/run", json={"revalidate": True})
+    assert reval.status_code == 202, reval.text
+    assert runs.work_once(Event())
+    assert len(author_calls) == 2
+    assert client.get(f"/api/v1/batches/{reval.json()['id']}/sources").json()["sources"][0]["collected_count"] == 1
+    assert len(client.get(f"/api/v1/sources/{source_id}/adapter").json()["versions"]) == 2

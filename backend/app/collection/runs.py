@@ -29,11 +29,18 @@ def _enqueue_source(db: storage.Transaction, source_id: str, *, revalidate: bool
         raise BusinessError(409, "该图库已有采集任务")
     if revalidate:
         subject = discipline or source["subject"] or next((item for item in constants.VISION_CATEGORIES if item in source["disciplines"]), "")
-        if subject not in constants.VISION_CATEGORIES:
+        if discipline and discipline not in constants.VISION_CATEGORIES:
             raise BusinessError(422, "请选择用于验证的学科")
         db.execute("UPDATE gallery_sources SET subject=?,state='testing',validation_json='[]' WHERE source_id=?", (subject, source_id))
     elif source["state"] not in {"validated", "ready"} or not source["adapter_version"]:
         raise BusinessError(409, "该图库需重新验证后才能续采")
+    else:
+        adapter_row = db.execute(
+            "SELECT enabled FROM gallery_adapters WHERE source_id=? AND version=?",
+            (source_id, source["adapter_version"]),
+        ).fetchone()
+        if adapter_row and not adapter_row[0]:
+            raise BusinessError(409, "该来源采集脚本已停用，请先启用或重新验证")
     batch_id = search._new_batch(db, "重新验证" if revalidate else "增量采集", "", source["name"])
     kind = "revalidate" if revalidate else "incremental"
     db.execute("INSERT INTO gallery_jobs(batch_id,kind,state,source_id) VALUES(?,?,'queued',?)", (batch_id, kind, source_id))
@@ -45,7 +52,9 @@ def _enqueue_source(db: storage.Transaction, source_id: str, *, revalidate: bool
 def enqueue_ready(db: storage.Transaction) -> list[str]:
     """Queue one incremental batch for every gallery that can continue and is idle."""
     rows = db.execute("""SELECT g.source_id FROM gallery_sources g JOIN sources s ON s.id=g.source_id
+        LEFT JOIN gallery_adapters a ON a.source_id=g.source_id AND a.version=g.adapter_version
         WHERE s.deleted_at='' AND g.state IN ('ready','validated') AND g.adapter_version>0
+          AND COALESCE(a.enabled, 1)=1
           AND s.access_policy!='manual' AND NOT EXISTS (
             SELECT 1 FROM batch_sources bs WHERE bs.source_id=g.source_id AND bs.status IN ('queued','running'))
         ORDER BY s.name,g.source_id""").fetchall()
@@ -226,7 +235,8 @@ def enqueue_due(when: datetime) -> str | None:
         if not enabled or enabled[0] != "1":
             return None
         source = db.execute("""SELECT g.source_id FROM gallery_sources g JOIN sources s ON s.id=g.source_id
-            WHERE g.state='ready' AND g.paused=0 AND g.next_at!='' AND g.next_at<=? AND s.deleted_at='' AND s.access_policy!='manual'
+            LEFT JOIN gallery_adapters a ON a.source_id=g.source_id AND a.version=g.adapter_version
+            WHERE g.state='ready' AND g.paused=0 AND COALESCE(a.enabled, 1)=1 AND g.next_at!='' AND g.next_at<=? AND s.deleted_at='' AND s.access_policy!='manual'
             AND NOT EXISTS (SELECT 1 FROM batch_sources bs WHERE bs.source_id=g.source_id AND bs.status IN ('queued','running'))
             ORDER BY g.next_at,g.source_id LIMIT 1""", (gallery._stamp(when),)).fetchone()
         if source:

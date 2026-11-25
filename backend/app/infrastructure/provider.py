@@ -30,6 +30,10 @@ def _open_provider(request: Request, timeout: int):
         return urlopen(request, timeout=timeout)
     return urlopen(request, timeout=timeout, context=_verified_tls_context())
 
+def connection_dropped(reason: BaseException) -> bool:
+    """True when the peer closed the TLS or TCP connection before a response finished."""
+    return isinstance(reason, (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError))
+
 def _provider_connection_error(action: str, exc: OSError) -> BusinessError:
     reason = exc.reason if isinstance(exc, URLError) else exc
     if isinstance(reason, ssl.SSLCertVerificationError):
@@ -38,6 +42,8 @@ def _provider_connection_error(action: str, exc: OSError) -> BusinessError:
         detail = "连接模型服务超时，请检查网络或代理"
     elif isinstance(reason, socket.gaierror):
         detail = "无法解析模型服务域名，请检查 Base URL 和 DNS"
+    elif connection_dropped(reason):
+        detail = "模型连接中断"
     else:
         detail = "无法连接模型服务，请检查 Base URL、网络或代理"
     return BusinessError(502, f"{action}失败：{detail}")

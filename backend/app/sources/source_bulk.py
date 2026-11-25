@@ -102,7 +102,7 @@ def _reason(row, payload):
         if row["active"]:
             return "来源已有采集任务"
     if action == "create_batch":
-        if row["state"] not in {None, "legacy"}:
+        if row["state"] not in {None, "legacy", "failed"}:
             return "已登记图库，请使用续采或重新验证"
         try:
             parts = urlsplit(row["url"].strip())

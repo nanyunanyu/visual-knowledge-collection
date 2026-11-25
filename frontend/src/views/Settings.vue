@@ -158,7 +158,8 @@ onMounted(load);
 <template>
   <div class="page-heading"><div><h1>设置</h1><p>分别配置 Codex 主/子 Agent 与低成本视觉模型，密钥加密保存在本机。</p></div><el-button :loading="loading" :disabled="busy || collectorSaving" @click="load">重新加载</el-button></div>
   <el-alert v-if="error" :title="error" type="error" :closable="false" />
-  <el-alert v-if="state&&!state.codex_cli_available" title="当前未检测到 Codex CLI。请安装 Codex CLI 并重启后端后再运行 Agent 批次。" type="warning" :closable="false" class="import-hint" />
+  <el-alert v-if="state&&!state.codex_cli_available" title="当前未检测到 Codex CLI。如网关不支持直连函数调用兜底，请安装 Codex CLI 并重启后端。" type="warning" :closable="false" class="import-hint" />
+  <el-alert v-if="state&&state.sandbox_configured&&!state.sandbox_available" title="脚本隔离沙箱服务当前不可用，请检查 script-sandbox 与 egress-proxy 容器状态。" type="warning" :closable="false" class="import-hint" />
   <section class="panel provider-form"><div class="section-heading"><div><h2>Agent 模型连接 · Codex Responses</h2><p>主 Agent 调度批次；每个子 Agent 只负责一个采集源。</p></div><el-tag :type="state?.agent?.configured?'success':'warning'">{{state?.agent?.configured?'已配置':'未配置'}}</el-tag></div>
     <el-form label-position="top" :disabled="loading || !!pending.agent" @submit.prevent>
       <el-form-item label="Base URL"><el-input v-model="agent.base_url" placeholder="https://api.openai.com/v1" /></el-form-item>
@@ -222,7 +223,7 @@ onMounted(load);
     <el-form-item label="允许私网 / 本地镜像地址"><el-switch v-model="collector.allow_private_hosts"/><div class="field-help">默认关闭。仅在内网镜像或本地试点需要时开启。</div></el-form-item>
     <div class="toolbar"><el-button type="primary" :loading="collectorSaving" @click="saveCollector">保存采集策略</el-button></div></el-form>
   </section>
-  <el-alert title="模型生成的审核与知识点仅作为建议，记录仍保持待复核状态。许可和署名为可选的内部追溯，不作为导出条件。采集阶段访问所选来源的公网页面、JSON 与 sitemap，不执行模型生成的代码，也不绕过登录、验证码或付费墙。" type="info" :closable="false" />
+  <el-alert title="模型生成的审核与知识点仅作为建议，记录仍保持待复核状态。许可和署名为可选的内部追溯，不作为导出条件。子 Agent 会在无密钥、隔离内网的沙箱中嗅探页面结构并生成采集脚本，试采通过后自动生效，不绕过登录、验证码或付费墙。" type="info" :closable="false" />
 </template>
 
 <style scoped>

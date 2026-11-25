@@ -74,6 +74,70 @@ services:
       - seccomp=./deploy/browser-seccomp.json
     cap_drop: [ALL]
     shm_size: 512m
+    environment:
+      DATABASE_URL: postgresql://workbench:${WORKBENCH_DB_PASSWORD:-workbench-local-dev}@postgres/visual_knowledge
+      CELERY_BROKER_URL: redis://redis:6379/0
+      DATA_DIR: /workbench/data
+      SANDBOX_URL: http://script-sandbox:8090
+      SANDBOX_AUTH_TOKEN: ${SANDBOX_AUTH_TOKEN:-workbench-sandbox-local}
+    networks:
+      - default
+      - sandbox_control
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+      script-sandbox:
+        condition: service_healthy
+  egress-proxy:
+    image: visual-knowledge-proxy:local
+    build:
+      context: .
+      dockerfile: deploy/proxy.Dockerfile
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    environment:
+      ALLOW_PRIVATE_HOSTS: ${ALLOW_PRIVATE_HOSTS:-0}
+    networks:
+      - sandbox_egress
+      - egress_public
+  script-sandbox:
+    image: visual-knowledge-sandbox:local
+    build:
+      context: .
+      dockerfile: deploy/sandbox.Dockerfile
+      args:
+        SANDBOX_UID: ${SANDBOX_UID:-502}
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g
+    shm_size: 512m
+    cap_drop: [ALL]
+    security_opt:
+      - seccomp=./deploy/browser-seccomp.json
+    environment:
+      HOME: /tmp
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      ALL_PROXY: http://egress-proxy:3128
+      NO_PROXY: 127.0.0.1,localhost
+      SANDBOX_AUTH_TOKEN: ${SANDBOX_AUTH_TOKEN:-workbench-sandbox-local}
+      SANDBOX_MAX_CONCURRENCY: ${SANDBOX_MAX_CONCURRENCY:-3}
+    networks:
+      - sandbox_control
+      - sandbox_egress
+    depends_on:
+      - egress-proxy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
   vision:
     <<: *backend
     command: [celery, -A, app.jobs.celery_app, worker, -Q, vision, -c, "8", -l, INFO, -n, "vision@%h"]
@@ -98,4 +162,11 @@ services:
 volumes:
   postgres_data:
   redis_data:
+networks:
+  sandbox_control:
+    internal: true
+  sandbox_egress:
+    internal: true
+  egress_public:
+    driver: bridge
 

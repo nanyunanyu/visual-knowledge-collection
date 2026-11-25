@@ -429,6 +429,10 @@ def _empty_stream(exc: Exception) -> bool:
     detail = getattr(exc, "detail", exc)
     return "事件流没有可用内容" in str(detail)
 
+def _connection_dropped(exc: Exception) -> bool:
+    detail = getattr(exc, "detail", exc)
+    return "模型连接中断" in str(detail)
+
 def _batch_vision_running(batch_id: str) -> bool:
     with storage.connect() as db:
         row = db.execute("SELECT status FROM batch_vision_jobs WHERE batch_id=?", (batch_id,)).fetchone()

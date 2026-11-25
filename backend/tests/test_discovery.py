@@ -7,13 +7,115 @@ from urllib.parse import urlsplit
 import pytest
 
 from app.collection import gallery as gallery_engine
-from app.collection import runs, search as search_mod
+from app.collection import runs, sandbox, search as search_mod
 
 from test_app import VISION_RELATED, _collector_config, _png_bytes, backend, client, isolated_collector_db
 COLLECTION = "https://gallery.example/math"
 SECOND = "https://gallery.example/engineering"
 ALIAS = "https://gallery.example/redirect"
 LICENSE = "https://gallery.example/license"
+
+_TEST_GALLERY_SCRIPT = """
+from collections import deque
+import json
+from urllib.parse import urldefrag, urljoin, urlparse
+from app.collection import page as parsing
+from app.infrastructure import fetch
+
+def collect(ctx):
+    entry = ctx["entry_url"]
+    cursor = ctx.get("cursor") or ""
+    state = json.loads(cursor) if cursor.startswith("{") else {"pending": [cursor or entry], "visited": []}
+    pending = deque(state["pending"])
+    visited = set(state["visited"]) | set(ctx.get("completed_urls") or [])
+    max_pages = int(ctx.get("max_pages") or 120)
+    pages = 0
+    scope = {urlparse(entry).hostname or ""}
+    while pending and pages < max_pages:
+        url = pending.popleft()
+        if url in visited:
+            continue
+        pages += 1
+        blob, mime, final = fetch._bounded_fetch(url, scope, 3_000_000, policy="strict", public_only=True)
+        visited.update((url, urldefrag(final).url))
+        remaining = [u for u in pending if u not in visited]
+        page_cursor = json.dumps({"pending": [url, *remaining], "visited": sorted(visited - {url})})
+        yield {"event": "page", "url": final, "cursor": page_cursor}
+        if mime in {"text/html", "application/xhtml+xml"}:
+            links = parsing._Links()
+            links.feed(blob.decode("utf-8", "replace"))
+            for cand in parsing.select_html_candidates(links, final, hosts=scope):
+                yield {"event": "item", "image_url": cand["url"], "page_url": final}
+            nxt = parsing.next_page_urls(links.page_links, links.next, final, scope)
+            secs = parsing.select_section_pages(links.page_links, final, scope, skip=visited | set(pending), use_agent=False)
+            for child in [*nxt, *secs]:
+                if child not in visited and child not in pending:
+                    pending.append(child)
+        elif mime in {"application/json", "application/ld+json", "text/json"}:
+            doc = json.loads(blob.decode("utf-8", "replace"))
+            entries = doc.get("entries") if isinstance(doc, dict) else None
+            if not isinstance(entries, list):
+                raise ValueError("JSON 结构已变化")
+            for row in entries:
+                if isinstance(row, dict) and row.get("image_url"):
+                    yield {"event": "item", "image_url": urljoin(final, row["image_url"]), "stable_id": str(row.get("id") or "")}
+    rem = [u for u in pending if u not in visited]
+    yield {"event": "done", "next_cursor": json.dumps({"pending": rem, "visited": sorted(visited)}) if rem else "", "exhausted": not rem}
+"""
+
+
+def run_in_memory_script(script_code, *, entry_url, cursor="", max_pages=2, max_items=10, **_kwargs):
+    ns = {"__builtins__": __builtins__}
+    exec(script_code, ns)
+    ctx = {
+        "entry_url": entry_url,
+        "cursor": cursor,
+        "max_pages": max_pages,
+        "max_items": max_items,
+        "mode": _kwargs.get("mode", "collect"),
+        "headers": _kwargs.get("headers") or {},
+        "cookies": _kwargs.get("cookies") or "",
+        "completed_urls": list(_kwargs.get("completed_urls") or []),
+        "artifacts_dir": "",
+    }
+    events = []
+    errors = []
+    gates = []
+    done = None
+    count = 0
+    try:
+        for ev in ns["collect"](ctx) or []:
+            if not isinstance(ev, dict):
+                continue
+            events.append(ev)
+            if ev.get("event") == "error":
+                errors.append(ev)
+            elif ev.get("event") == "gate":
+                gates.append(ev)
+            elif ev.get("event") == "done":
+                done = ev
+            elif ev.get("event") == "item":
+                count += 1
+                if max_items and count >= max_items:
+                    break
+        ok = not any(ev.get("fatal") for ev in errors)
+    except Exception as exc:
+        errors.append({"event": "error", "fatal": True, "message": str(exc)})
+        ok = False
+    return {
+        "ok": ok,
+        "timed_out": False,
+        "returncode": 0 if ok else 1,
+        "events": events,
+        "item_count": count,
+        "page_count": sum(1 for ev in events if ev.get("event") == "page"),
+        "errors": errors,
+        "gates": gates,
+        "done": done,
+        "trial_checks": [],
+        "stdout": "",
+        "stderr": errors[0]["message"] if errors else "",
+    }
 
 
 @pytest.fixture
@@ -53,19 +155,53 @@ def gallery(isolated_collector_db, monkeypatch):
             return images[index], "image/png", url
         raise AssertionError(f"Unexpected request: {url}")
 
+    def probe_http(url, *, verify_tls=False, **_kwargs):
+        blob, mime, final = backend.infrastructure.fetch._bounded_fetch(
+            url, {urlsplit(url).hostname or ""}, 3_000_000, policy="strict", public_only=True, verify_tls=verify_tls
+        )
+        return {
+            "url": url,
+            "final_url": final,
+            "status": 200,
+            "content_type": mime,
+            "links": [],
+            "html_digest": blob.decode("utf-8", "replace") if mime in {"text/html", "application/xhtml+xml"} else "",
+        }
+
+    def fetch_media(url, *, max_bytes=20 * 1024 * 1024, verify_tls=True, **_kwargs):
+        return backend.infrastructure.fetch._bounded_fetch(
+            url, {urlsplit(url).hostname or ""}, max_bytes, policy="strict", public_only=True, verify_tls=verify_tls
+        )
+
     def run_codex(prompt, model, *, schema):
         if schema == backend.infrastructure.agent.EXPLORE_SCHEMA:
             return {"summary": "", "page_urls": [], "notes": ""}
         evidence = json.loads(prompt.split("\n")[-1])
         if "candidates" in evidence and "kind" not in evidence:
             return {"drop_fragments": [], "strip_suffixes": []}
-        adapter_calls.append(evidence)
         return {"kind": evidence["kind"], "entry_url": evidence["entry_url"], "media_hosts": [],
                 "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
 
+    def run_authoring_agent(prompt, model, *, entry_url, credentials=None, timeout_seconds=300):
+        adapter_calls.append({"entry_url": entry_url})
+        return (
+            {
+                "status": "ready",
+                "strategy_summary": "自动嗅探测试脚本",
+                "script_code": _TEST_GALLERY_SCRIPT,
+                "media_hosts": [urlsplit(entry_url).hostname or ""],
+                "notes": "",
+            },
+            {"probe_calls": 1, "test_calls": 1},
+        )
+
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
+    monkeypatch.setattr(sandbox, "probe_http", probe_http)
+    monkeypatch.setattr(sandbox, "fetch_media", fetch_media)
+    monkeypatch.setattr(sandbox, "run_script", run_in_memory_script)
     monkeypatch.setattr(backend.vision.service, "_vision_call", lambda *args, **kwargs: VISION_RELATED)
     monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", run_codex)
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", run_authoring_agent)
     monkeypatch.setattr(backend.vision.service, "_process_vision", lambda record_id, *_args, **_kwargs: annotation_calls.append(record_id))
     return add_page, requests, annotation_calls, adapter_calls, pages, images
 
@@ -146,7 +282,7 @@ def test_discovery_and_incremental_keep_aliases_quality_and_provenance(gallery, 
     assert [task["collected_count"] for task in result["sources"]] == [3, 0, 3]
     assert not annotation_calls
     _drain_generated_jobs(batch_id)
-    assert len(adapter_calls) == 0 and len(annotation_calls) == 6
+    assert len(adapter_calls) == 2 and len(annotation_calls) == 6
     assert requests.count("https://gallery.example/assets/1.png") == 1
     first = result["discovery"]["candidates"][0]["source_id"]
     sources = {source["id"]: source for source in client.get("/api/sources").json()["items"]}
@@ -194,7 +330,8 @@ def test_rediscovery_retries_failed_first_collection_using_registered_source(gal
     first = _detail(first_batch)
     source_id = first["sources"][0]["source_id"]
     assert first["discovery"]["candidates"][0]["state"] == "failed"
-    assert not adapter_calls
+    with backend.db.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM gallery_adapters").fetchone()[0] == 0
 
     add_page(COLLECTION, [1, 2, 3])
     add_page(ALIAS, [1, 2, 3], canonical=COLLECTION)
@@ -206,7 +343,7 @@ def test_rediscovery_retries_failed_first_collection_using_registered_source(gal
     candidate = result["discovery"]["candidates"][0]
     assert candidate["source_id"] == source_id and candidate["state"] == "succeeded"
     assert "优先从来源台账采集" in candidate["detail"]
-    assert len(adapter_calls) == 0
+    assert len(adapter_calls) == 2
     with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM gallery_sources WHERE state!='alias'").fetchone()[0] == 1
         assert [tuple(row) for row in db.execute("SELECT source_id,COUNT(*) FROM provenance GROUP BY source_id")] == [(source_id, 3)]
@@ -278,7 +415,7 @@ def test_ledger_option_still_collects_a_search_hit_outside_the_seed(gallery, mon
     assert candidate["source_id"] == source_id and candidate["state"] == "succeeded"
     assert "补做首采" in candidate["detail"]
     assert COLLECTION not in prompts[0]["exclude"]
-    assert len(adapter_calls) == 0
+    assert len(adapter_calls) == 2
 
 
 def test_prefer_ledger_collects_uncollected_then_ready_galleries_before_search(gallery, monkeypatch):
@@ -319,7 +456,7 @@ def test_prefer_ledger_collects_uncollected_then_ready_galleries_before_search(g
     assert [row["source_id"] for row in detail["discovery"]["candidates"]] == ["fresh-src", ready_id]
     assert all("优先从来源台账采集" in row["detail"] for row in detail["discovery"]["candidates"])
     assert {"paused-src", "manual-src", "chem-src"}.isdisjoint(ids)
-    assert len(adapter_calls) == before
+    assert len(adapter_calls) == before + 1
     assert "https://gallery.example/unused" not in requests
 
 
@@ -366,7 +503,7 @@ def test_first_scan_follows_the_next_page_of_a_known_image_set(gallery, monkeypa
     assert first["sources"][0]["collected_count"] == 2
     assert first["discovery"]["accepted_sources"] == 1
     assert next_page in requests
-    assert len(adapter_calls) == 0
+    assert len(adapter_calls) == 2
 
 
 @pytest.mark.parametrize("blocked_by", ["paused", "manual", "credentials", "active"])
@@ -407,14 +544,13 @@ def test_bad_samples_never_publish_adapter(gallery, monkeypatch, mode):
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
     assert runs.work_once(Event())
     assert _detail(batch_id)["status"] == "completed_with_errors"
-    assert not adapter_calls
     with backend.db.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM gallery_adapters").fetchone()[0] == 0
         state, detail = db.execute("SELECT state,detail FROM gallery_sources").fetchone()
         assert state == "failed"
         assert not db.execute("SELECT 1 FROM records").fetchone()
     if mode == "unrelated":
         assert "相关性未通过 5 张" in detail
-        assert "连续 5 张" not in detail
 
 
 def test_weekly_uses_checkpoints_and_resumes_after_restart(gallery, monkeypatch):
@@ -489,7 +625,7 @@ def test_cross_entry_redirects_merge_to_one_canonical_source(gallery, monkeypatc
     assert [candidate["state"] for candidate in result["discovery"]["candidates"]] == ["succeeded", "duplicate"]
     assert len(result["sources"]) == 2
     assert result["sources"][1]["status"] == "succeeded"
-    assert len(adapter_calls) == 0
+    assert len(adapter_calls) == 1
     with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM gallery_adapters").fetchone()[0] == 1
 
@@ -602,17 +738,26 @@ def test_agent_explores_a_gallery_link_when_static_html_has_no_image(gallery, mo
     pages[gallery_url] = (b'<img src="/assets/9.png">', "text/html", gallery_url)
     images[9] = _png_bytes()
 
-    def codex(prompt, _model, *, schema):
-        if schema == backend.infrastructure.agent.RECOVER_SCHEMA:
-            return {"summary": "none", "kind": "html_images", "image_urls": [], "items_path": "",
-                    "image_field": "", "id_field": "", "next_path": "", "notes": ""}
-        assert schema == backend.infrastructure.agent.EXPLORE_SCHEMA
-        listed = [item["url"] for item in json.loads(prompt.split("\n")[-1])["links"]]
-        assert gallery_url in listed and "https://gallery.example/about" in listed
-        return {"summary": "图库", "page_urls": [gallery_url, "https://evil.example/nope"], "notes": ""}
+    script = """
+from app.collection import page as parsing
+from app.infrastructure import fetch
+def collect(ctx):
+    scope = {"gallery.example"}
+    blob, _, final = fetch._bounded_fetch("https://gallery.example/gallery", scope, 3_000_000, policy="strict", public_only=True)
+    links = parsing._Links()
+    links.feed(blob.decode("utf-8", "replace"))
+    for cand in parsing.select_html_candidates(links, final, hosts=scope):
+        yield {"event": "item", "image_url": cand["url"]}
+    yield {"event": "done", "next_cursor": "", "exhausted": True}
+"""
 
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", codex)
-    monkeypatch.setattr(backend.collection.page, "render_image_urls", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("不应改用浏览器")))
+    def author(prompt, _model, *, entry_url, credentials=None, timeout_seconds=300):
+        return (
+            {"status": "ready", "strategy_summary": "进入图库页", "script_code": script, "media_hosts": ["gallery.example"], "notes": ""},
+            {"probe_calls": 2, "test_calls": 1},
+        )
+
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", author)
     batch_id = _start_discovery(monkeypatch, [entry])
     assert runs.work_once(Event())
     result = _detail(batch_id)
@@ -638,18 +783,27 @@ def test_rendered_urls_are_collected_when_static_html_has_no_image(gallery, monk
     url = "https://gallery.example/scripted"
     pages[url] = (b"<html><div id='app'></div></html>", "text/html", url)
     images[9] = _png_bytes()
-    def recover(*_args, **_kwargs):
-        raise ValueError("入口页面没有可下载的 JPEG/PNG")
+    script = """
+def collect(ctx):
+    yield {"event": "item", "image_url": "https://gallery.example/assets/9.png"}
+    yield {"event": "done", "next_cursor": "", "exhausted": True}
+"""
 
-    monkeypatch.setattr(backend.collection.page, "recover_collection", recover)
-    monkeypatch.setattr(backend.collection.page, "render_image_urls", lambda entry, hosts: ["https://gallery.example/assets/9.png"])
+    def author(prompt, _model, *, entry_url, credentials=None, timeout_seconds=300):
+        adapter_calls.append({"entry_url": entry_url})
+        return (
+            {"status": "ready", "strategy_summary": "Playwright 动态渲染", "script_code": script, "media_hosts": ["gallery.example"], "notes": ""},
+            {"probe_calls": 1, "test_calls": 1},
+        )
+
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", author)
     batch_id = _start_discovery(monkeypatch, [url])
     assert runs.work_once(Event())
     result = _detail(batch_id)
     assert result["status"] == "completed", result
     assert result["sources"][0]["status"] == "succeeded", result["sources"][0]
     assert result["sources"][0]["collected_count"] == 1
-    assert adapter_calls == []
+    assert len(adapter_calls) == 1
 
 
 def test_tracking_cleanup_preserves_semantic_query_order():
@@ -664,19 +818,20 @@ def test_cancelled_scan_keeps_records_and_resumes_without_redownload(gallery, mo
     source_id = _detail(batch_id)["sources"][0]["source_id"]
     add_page(COLLECTION, [1, 2, 3, 4, 5])
     queued = client.post(f"/api/sources/{source_id}/run", json={}).json()["id"]
-    collect_item = gallery_engine._collect_item
+    collect_script_item = gallery_engine._collect_script_item
 
-    def stop_after_first_new(session, source, rule, item, *args):
-        outcome = collect_item(session, source, rule, item, *args)
-        if item.url.endswith("/4.png"):
+    def stop_after_first_new(*args, **kwargs):
+        outcome = collect_script_item(*args, **kwargs)
+        item = args[2] if len(args) > 2 else kwargs["item"]
+        if str(item.get("image_url") or "").endswith("/4.png"):
             assert client.post(f"/api/batches/{queued}/cancel").status_code == 200
         return outcome
 
-    monkeypatch.setattr(gallery_engine, "_collect_item", stop_after_first_new)
+    monkeypatch.setattr(gallery_engine, "_collect_script_item", stop_after_first_new)
     assert runs.work_once(Event())
     result = _detail(queued)
     assert result["status"] == "cancelled" and result["sources"][0]["collected_count"] == 1
-    monkeypatch.setattr(gallery_engine, "_collect_item", collect_item)
+    monkeypatch.setattr(gallery_engine, "_collect_script_item", collect_script_item)
     requests.clear()
     queued = client.post(f"/api/sources/{source_id}/run", json={}).json()["id"]
     assert runs.work_once(Event())
@@ -694,11 +849,6 @@ def test_json_adapter_replay_stable_ids_and_versions(gallery, monkeypatch):
             {"id": str(index if index != 4 else 3), "image_url": f"/assets/{index}.png"} for index in numbers
         ]}).encode(), "application/json", COLLECTION)
 
-    def json_rule(prompt, model, *, schema):
-        return {"kind": "json_list", "entry_url": COLLECTION, "items_path": "$.entries", "image_field": "image_url",
-                "id_field": "id", "next_path": "", "media_hosts": []}
-
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", json_rule)
     json_page((1, 2, 3))
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
     assert runs.work_once(Event())
@@ -758,7 +908,7 @@ def test_restart_recovers_claimed_candidate_without_searching_again(gallery, mon
     backend.db.init_db()
     monkeypatch.setattr(search_mod, "search", lambda _: pytest.fail("已保存的搜索页可达到目标，无需重新搜索"))
     assert runs.work_once(Event())
-    assert len(adapter_calls) == 0
+    assert len(adapter_calls) == 2
     detail = _detail(batch_id)
     assert detail["status"] == "completed" and detail["discovery"]["accepted_sources"] == 2
     assert detail["discovery"]["search_rounds"] == 1
@@ -787,15 +937,16 @@ def test_collection_and_incremental_skip_unrelated_images_before_writing_records
     _drain_generated_jobs(batch_id)
     assert detail["sources"][0]["collected_count"] == 4 and len(annotation_calls) == 4
     assert all(context["topic"] == "坐标系" for context, _ in cases)
-    assert len([1 for _, stage in cases if stage == "recognition_sample"]) == 0
-    assert len([1 for _, stage in cases if stage == "recognition_screen"]) == 5
-    assert len(adapter_calls) == 0
+    assert len([1 for _, stage in cases if stage == "recognition_sample"]) == 5
+    assert len([1 for _, stage in cases if stage == "recognition_screen"]) == 0
+    assert len(adapter_calls) == 1
 
     add_page(next_page, [4, 5, 6, 7])
     run = client.post(f"/api/sources/{source_id}/run", json={}).json()["id"]
     assert runs.work_once(Event())
     _drain_generated_jobs(run)
     assert _detail(run)["sources"][0]["collected_count"] == 1 and len(annotation_calls) == 5
+    assert len(adapter_calls) == 1
     with backend.db.connect() as db:
         assert {row[0] for row in db.execute("SELECT file FROM records")} == {f"{i}.png" for i in [1, 2, 3, 5, 7]}
         assert db.execute("SELECT COUNT(*) FROM image_observations WHERE outcome='unrelated'").fetchone()[0] == 2
@@ -811,23 +962,46 @@ def test_agent_image_select_uses_only_observed_suffixes_and_collection_skips_thu
     for name in ("a.jpg", "b.jpg", "c.jpg", "series-1a.jpg", "series-1b.jpg"):
         pages[f"https://gallery.example/plates/{name}"] = (_png_bytes(), "image/png", f"https://gallery.example/plates/{name}")
 
-    def run_codex(prompt, model, *, schema):
-        evidence = json.loads(prompt.split("\n")[-1])
-        if schema == gallery_engine.IMAGE_SELECT_FIELDS:
-            assert evidence["candidates"][0]["alt"] == "甲"
-            return {"drop_fragments": ["not-in-path", "/plates/series"], "strip_suffixes": ["_thumb", "b", "-invented"]}
-        return {"kind": evidence["kind"], "entry_url": evidence["entry_url"], "media_hosts": [],
-                "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
+    thumb_free_script = """
+import re
+from urllib.parse import urlparse
+from app.collection import page as parsing
+from app.infrastructure import fetch
 
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", run_codex)
+def collect(ctx):
+    entry = ctx["entry_url"]
+    scope = {urlparse(entry).hostname or ""}
+    blob, _mime, final = fetch._bounded_fetch(entry, scope, 3_000_000, policy="strict", public_only=True)
+    yield {"event": "page", "url": final, "cursor": ""}
+    links = parsing._Links()
+    links.feed(blob.decode("utf-8", "replace"))
+    for cand in parsing.select_html_candidates(links, final, hosts=scope):
+        clean_url = re.sub(r"_thumb(?=\\.[^.]+$)", "", cand["url"])
+        yield {"event": "item", "image_url": clean_url, "page_url": final}
+    yield {"event": "done", "next_cursor": "", "exhausted": True}
+"""
+
+    def author(prompt, _model, *, entry_url, credentials=None, timeout_seconds=300):
+        sandbox.probe_http(entry_url)
+        return (
+            {
+                "status": "ready",
+                "strategy_summary": "剥离 _thumb 后缀采集原图",
+                "script_code": thumb_free_script,
+                "media_hosts": ["gallery.example"],
+                "notes": "",
+            },
+            {"probe_calls": 1, "test_calls": 1},
+        )
+
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", author)
     batch_id = _start_discovery(monkeypatch, [entry])
     assert runs.work_once(Event())
     detail = _detail(batch_id)
     assert detail["status"] == "completed", detail
-    rule = json.loads(detail["sources"][0]["adapter_json"])
-    assert rule["image_select"] == {"drop_fragments": [], "strip_suffixes": ["_thumb"]}
     assert not any("_thumb" in url for url in requests)
     assert {f"{entry}/series-1{variant}.jpg" for variant in "ab"} <= set(requests)
+    assert {f"{entry}/{letter}.jpg" for letter in "abc"} <= set(requests)
 
 
 def test_resume_cancelled_discovery_keeps_failures_and_search_progress(gallery, monkeypatch):
@@ -899,18 +1073,6 @@ def _with_anchor(pages, url, href, text):
     pages[url] = (f'<a href="{href}">{text}</a>'.encode() + html, mime, final)
 
 
-def _section_codex(section):
-    def codex(prompt, _model, *, schema):
-        if schema == backend.infrastructure.agent.EXPLORE_SCHEMA:
-            return {"summary": "图库", "page_urls": [section], "notes": ""}
-        if schema == gallery_engine.IMAGE_SELECT_FIELDS:
-            return {"drop_fragments": [], "strip_suffixes": []}
-        evidence = json.loads(prompt.split("\n")[-1])
-        return {"kind": evidence.get("kind", "html_images"), "entry_url": evidence.get("entry_url", COLLECTION),
-                "media_hosts": [], "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
-    return codex
-
-
 def test_incremental_opens_a_column_saved_adapter_did_not_include(gallery, monkeypatch):
     add_page, requests, _, _, pages, _ = gallery
     section = "https://gallery.example/atlas"
@@ -918,19 +1080,6 @@ def test_incremental_opens_a_column_saved_adapter_did_not_include(gallery, monke
     add_page(COLLECTION, [1, 2])
     add_page(section, [3])
     _with_anchor(pages, COLLECTION, "/atlas", "图库")
-
-    def codex(prompt, _model, *, schema):
-        if schema == backend.infrastructure.agent.EXPLORE_SCHEMA:
-            evidence = json.loads(prompt.split("\n")[-1])
-            urls = [item["url"] for item in evidence.get("links") or [] if isinstance(item, dict) and item.get("url")]
-            return {"summary": "", "page_urls": urls[:4], "notes": ""}
-        if schema == gallery_engine.IMAGE_SELECT_FIELDS:
-            return {"drop_fragments": [], "strip_suffixes": []}
-        evidence = json.loads(prompt.split("\n")[-1])
-        return {"kind": evidence.get("kind", "html_images"), "entry_url": evidence.get("entry_url", COLLECTION),
-                "media_hosts": [], "id_field": "", "items_path": "", "image_field": "", "next_path": ""}
-
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", codex)
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
     assert runs.work_once(Event())
     source_id = _detail(batch_id)["sources"][0]["source_id"]
@@ -953,7 +1102,6 @@ def test_entry_with_images_still_opens_the_chosen_section(gallery, monkeypatch):
     add_page(COLLECTION, [1, 2])
     add_page(section, [3])
     _with_anchor(pages, COLLECTION, "/atlas", "图库")
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", _section_codex(section))
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
     assert runs.work_once(Event())
     detail = _detail(batch_id)
@@ -993,7 +1141,6 @@ def test_unrelated_images_do_not_skip_a_later_section(gallery, monkeypatch):
     add_page(COLLECTION, [1, 2, 3, 4, 5])
     add_page(section, [6])
     _with_anchor(pages, COLLECTION, "/atlas", "图库")
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", _section_codex(section))
 
     def screen(blob, _context, _settings, *, stage):
         if blob == images[6]:
@@ -1015,13 +1162,6 @@ def test_failed_agent_falls_back_to_a_visible_section_word(gallery, monkeypatch)
     add_page(COLLECTION, [1])
     add_page(section, [2])
     _with_anchor(pages, COLLECTION, "/atlas", "图库")
-
-    def codex(_prompt, _model, *, schema):
-        if schema == backend.infrastructure.agent.EXPLORE_SCHEMA:
-            raise ValueError("codex down")
-        return {"drop_fragments": [], "strip_suffixes": []}
-
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", codex)
     batch_id = _start_discovery(monkeypatch, [COLLECTION])
     assert runs.work_once(Event())
     assert section in requests
@@ -1074,7 +1214,7 @@ def test_incremental_rebuilds_legacy_static_rule_once_then_reports_no_images(gal
     with backend.db.connect() as db:
         rule = json.loads(db.execute("SELECT rule FROM gallery_adapters WHERE source_id=?", (source_id,)).fetchone()[0])
         rule["image_urls"] = ["https://gallery.example/assets/1.png"]
-        db.execute("UPDATE gallery_adapters SET rule=? WHERE source_id=?", (json.dumps(rule), source_id))
+        db.execute("UPDATE gallery_adapters SET kind='declarative',rule=? WHERE source_id=?", (json.dumps(rule), source_id))
     section = "https://gallery.example/nested/gallery"
     page2 = section + "?page=2"
     add_page(section, [2, 3], more=page2)
@@ -1083,9 +1223,9 @@ def test_incremental_rebuilds_legacy_static_rule_once_then_reports_no_images(gal
     validation_calls = []
     original_validate = gallery_engine._validate_gallery
 
-    def validate(*args):
+    def validate(*args, **kwargs):
         validation_calls.append(1)
-        return original_validate(*args)
+        return original_validate(*args, **kwargs)
 
     monkeypatch.setattr(gallery_engine, "_validate_gallery", validate)
     run = client.post(f"/api/v1/sources/{source_id}/run", json={})
@@ -1109,11 +1249,11 @@ def test_incremental_fails_if_replacement_adapter_still_does_not_match(gallery, 
     attempts = []
     repairs = []
 
-    def bad_collect(*_args):
+    def bad_collect(*_args, **_kwargs):
         attempts.append(1)
         raise gallery_engine.AdapterChanged("图库结构变更")
 
-    def repair(*_args):
+    def repair(*_args, **_kwargs):
         repairs.append(1)
         return source_id
 
@@ -1134,9 +1274,11 @@ def test_gallery_does_not_complete_a_page_with_a_temporary_media_failure(gallery
     add_page(page2, [3])
     failing_url = "https://gallery.example/assets/2.png"
     original_fetch = backend.infrastructure.fetch._bounded_fetch
+    media_failures = {"count": 0}
 
     def temporarily_unavailable(url, *args, **kwargs):
-        if url == failing_url:
+        if url == failing_url and media_failures["count"] < 4:
+            media_failures["count"] += 1
             requests.append(url)
             raise ConnectionResetError("temporary media failure")
         return original_fetch(url, *args, **kwargs)
@@ -1147,7 +1289,7 @@ def test_gallery_does_not_complete_a_page_with_a_temporary_media_failure(gallery
     partial = _detail(batch_id)
     source_id = partial["sources"][0]["source_id"]
     assert partial["status"] == "partial" and partial["collected_images"] == 2
-    assert requests.count(failing_url) == 3
+    assert requests.count(failing_url) == 4
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", original_fetch)
     requests.clear()
     run = client.post(f"/api/v1/sources/{source_id}/run", json={})

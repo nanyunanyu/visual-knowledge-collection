@@ -82,7 +82,7 @@ def source_filters(q="", category="", gallery="", collected="", manual_available
     elif collected == "no":
         clauses.append(f"NOT {_COLLECTED_SOURCE}")
     if manual_available:
-        clauses.append("""NOT EXISTS (SELECT 1 FROM gallery_sources g WHERE g.source_id=s.id AND g.state!='legacy')""")
+        clauses.append("""NOT EXISTS (SELECT 1 FROM gallery_sources g WHERE g.source_id=s.id AND g.state NOT IN ('legacy','failed'))""")
     return " WHERE " + " AND ".join(clauses), args
 
 

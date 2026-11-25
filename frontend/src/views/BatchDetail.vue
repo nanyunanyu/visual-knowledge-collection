@@ -43,9 +43,20 @@ const showVision = computed(() => {
   return Boolean(item && (Object.keys(item.counts).length || item.job || item.legacy_recheck_count));
 });
 const stageLabels: Record<string, string> = {
-  search: "搜索", dispatch: "调度", validation: "验证", collect: "采集", complete: "完成", vision: "识别",
+  search: "搜索", dispatch: "调度", sniff: "嗅探分析", script: "编写脚本", sandbox: "沙箱试采",
+  validation: "验证", collect: "采集", complete: "完成", vision: "识别",
   adapter: "适配", adapt: "适配", retry: "重试", cancel: "取消", resume: "恢复", failed: "失败",
 };
+const scriptOpen = ref(false), scriptLoading = ref(false), scriptDetail = ref<Data | null>(null);
+async function openScript(row: Data) {
+  scriptOpen.value = true;
+  scriptLoading.value = true;
+  scriptDetail.value = null;
+  try {
+    scriptDetail.value = await api<Data>(`/sources/${encodeURIComponent(String(row.source_id))}/adapter`);
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { scriptLoading.value = false; }
+}
 const eventFilter = ref<"all" | "alert" | "active">("all");
 const showEarlierEvents = ref(false);
 const eventDetailOpen = ref<Record<string, boolean>>({});
@@ -324,7 +335,7 @@ onUnmounted(() => { stop(); requestId++; });
         <el-table-column label="进度" width="160"><template #default="{ row }"><el-progress :percentage="row.progress || 0" /></template></el-table-column>
         <el-table-column prop="collected_count" label="已入库" width="90" />
         <el-table-column prop="error" label="错误/说明" min-width="220" show-overflow-tooltip />
-        <el-table-column label="操作" width="120"><template #default="{ row }"><el-button v-if="retryable(row)" link type="primary" :disabled="retryBlocked" @click="retry(row)">{{ row.status === "partial" ? "继续采集" : "重试来源" }}</el-button><el-button v-else-if="row.low_yield" link type="primary" :disabled="revalidating" @click="revalidateSource(row)">重新验证</el-button></template></el-table-column>
+        <el-table-column label="操作" width="170"><template #default="{ row }"><el-button v-if="retryable(row)" link type="primary" :disabled="retryBlocked" @click="retry(row)">{{ row.status === "partial" ? "继续采集" : "重试来源" }}</el-button><el-button v-else-if="row.low_yield" link type="primary" :disabled="revalidating" @click="revalidateSource(row)">重新验证</el-button><el-button v-if="row.adapter_json" link type="info" @click="openScript(row)">查看脚本</el-button></template></el-table-column>
       </el-table>
       <el-pagination v-if="detail.source_total > pageSize" v-model:current-page="taskPage" :page-size="pageSize" :total="detail.source_total" layout="total, prev, pager, next" @current-change="refresh" />
     </section>
@@ -385,6 +396,16 @@ onUnmounted(() => { stop(); requestId++; });
       <el-button type="primary" @click="confirmResume(true)">清除失败并重试</el-button>
     </template>
   </el-dialog>
+  <el-dialog v-model="scriptOpen" title="来源采集脚本" width="min(720px, calc(100vw - 32px))">
+    <div v-loading="scriptLoading">
+      <template v-if="scriptDetail?.current">
+        <p><b>{{ scriptDetail.source_name }}</b> · v{{ scriptDetail.current.version }} · <el-tag size="small" :type="scriptDetail.current.enabled ? 'success' : 'danger'">{{ scriptDetail.current.enabled ? '已启用' : '已停用' }}</el-tag></p>
+        <p v-if="scriptDetail.current.strategy_summary" class="muted">{{ scriptDetail.current.strategy_summary }}</p>
+        <pre v-if="scriptDetail.current.script_code" class="batch-script-code"><code>{{ scriptDetail.current.script_code }}</code></pre>
+      </template>
+      <el-empty v-else-if="!scriptLoading" description="暂无脚本记录" />
+    </div>
+  </el-dialog>
 </template>
 
 <style scoped>
@@ -427,6 +448,7 @@ onUnmounted(() => { stop(); requestId++; });
 .event-detail.clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .event-more { margin-top: 12px; background: none; border: 0; padding: 0; cursor: pointer; }
 .event-row.pulse { animation: event-pulse 1.6s ease-in-out infinite; }
+.batch-script-code { margin: 8px 0 0; padding: 12px; max-height: 360px; overflow: auto; border-radius: 6px; background: #101824; color: #e4edf7; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 @keyframes event-pulse { 0%, 100% { border-left-color: #438fe1; } 50% { border-left-color: #c6dff8; } }
 @keyframes event-pulse-dark { 0%, 100% { border-left-color: #77b7f5; } 50% { border-left-color: #426b92; } }
 @media (prefers-reduced-motion: reduce) { .event-row.pulse { animation: none; } }

@@ -631,6 +631,109 @@ def _fake_fetch(image_blob: bytes):
     return fetch
 
 
+_TEST_MANUAL_SCRIPT = """
+from collections import deque
+import json
+from urllib.parse import urldefrag, urlparse
+from app.collection import page as parsing
+from app.infrastructure import fetch
+
+def collect(ctx):
+    entry = ctx["entry_url"]
+    cursor = ctx.get("cursor") or ""
+    state = json.loads(cursor) if cursor.startswith("{") else {"pending": [cursor or entry], "visited": []}
+    pending = deque(state["pending"])
+    visited = set(state["visited"])
+    max_pages = int(ctx.get("max_pages") or 120)
+    pages = 0
+    scope = {urlparse(entry).hostname or ""}
+    while pending and pages < max_pages:
+        url = pending.popleft()
+        if url in visited:
+            continue
+        pages += 1
+        blob, mime, final = fetch._bounded_fetch(url, scope, 3_000_000)
+        visited.update((url, urldefrag(final).url))
+        remaining = [u for u in pending if u not in visited]
+        yield {"event": "page", "url": final, "cursor": json.dumps({"pending": [url, *remaining], "visited": sorted(visited - {url})})}
+        links = parsing._Links()
+        links.feed(blob.decode("utf-8", "replace"))
+        for cand in parsing.select_html_candidates(links, final, hosts=scope):
+            yield {"event": "item", "image_url": cand["url"], "page_url": final}
+        nxt = parsing.next_page_urls(links.page_links, links.next, final, scope)
+        secs = parsing.select_section_pages(links.page_links, final, scope, skip=visited | set(pending), use_agent=False)
+        for child in [*nxt, *secs]:
+            if child not in visited and child not in pending:
+                pending.append(child)
+    rem = [u for u in pending if u not in visited]
+    yield {"event": "done", "next_cursor": json.dumps({"pending": rem, "visited": sorted(visited)}) if rem else "", "exhausted": not rem}
+"""
+
+
+def _run_manual_test_script(script_code, *, entry_url, cursor="", max_pages=2, max_items=10, **_kwargs):
+    ns = {"__builtins__": __builtins__}
+    exec(script_code, ns)
+    ctx = {"entry_url": entry_url, "cursor": cursor, "max_pages": max_pages, "max_items": max_items,
+           "mode": _kwargs.get("mode", "collect"), "headers": _kwargs.get("headers") or {},
+           "cookies": _kwargs.get("cookies") or "", "artifacts_dir": ""}
+    events, errors, gates, done, count = [], [], [], None, 0
+    try:
+        for ev in ns["collect"](ctx) or []:
+            if not isinstance(ev, dict):
+                continue
+            events.append(ev)
+            if ev.get("event") == "error":
+                errors.append(ev)
+            elif ev.get("event") == "gate":
+                gates.append(ev)
+            elif ev.get("event") == "done":
+                done = ev
+            elif ev.get("event") == "item":
+                count += 1
+                if max_items and count >= max_items:
+                    break
+        ok = not any(ev.get("fatal") for ev in errors)
+    except Exception as exc:
+        errors.append({"event": "error", "fatal": True, "message": str(exc)})
+        ok = False
+    return {"ok": ok, "timed_out": False, "returncode": 0 if ok else 1, "events": events, "item_count": count,
+            "page_count": sum(1 for ev in events if ev.get("event") == "page"), "errors": errors, "gates": gates,
+            "done": done, "trial_checks": [], "stdout": "", "stderr": errors[0]["message"] if errors else ""}
+
+
+def _patch_manual_script_env(monkeypatch, *, script_code: str = _TEST_MANUAL_SCRIPT, author_fn=None):
+    from urllib.parse import urlsplit
+    from app.collection import sandbox
+
+    monkeypatch.setenv("AGENT_API_KEY", "agent-test-key")
+    monkeypatch.setenv("AGENT_MAIN_MODEL", "main-test")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-test")
+
+    def probe_http(url, *, verify_tls=False, **_kwargs):
+        blob, mime, final = backend.infrastructure.fetch._bounded_fetch(
+            url, {urlsplit(url).hostname or ""}, 3_000_000, verify_tls=verify_tls
+        )
+        return {"url": url, "final_url": final, "status": 200, "content_type": mime, "links": [],
+                "html_digest": blob.decode("utf-8", "replace") if mime in {"text/html", "application/xhtml+xml"} else ""}
+
+    def fetch_media(url, *, max_bytes=20 * 1024 * 1024, verify_tls=True, **_kwargs):
+        return backend.infrastructure.fetch._bounded_fetch(
+            url, {urlsplit(url).hostname or ""}, max_bytes, verify_tls=verify_tls
+        )
+
+    def default_author(prompt, model, *, entry_url, credentials=None, timeout_seconds=300):
+        return (
+            {"status": "ready", "strategy_summary": "测试嗅探脚本", "script_code": script_code,
+             "media_hosts": [urlsplit(entry_url).hostname or ""], "notes": ""},
+            {"probe_calls": 1, "test_calls": 1},
+        )
+
+    monkeypatch.setattr(sandbox, "probe_http", probe_http)
+    monkeypatch.setattr(sandbox, "fetch_media", fetch_media)
+    monkeypatch.setattr(sandbox, "run_script", _run_manual_test_script)
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", author_fn or default_author)
+
+
 def _collector_config(**overrides):
     payload = {"policy": "open", "allow_private_hosts": False, **overrides}
     response = client.post("/api/config/collector", json=payload)
@@ -862,10 +965,8 @@ def test_batch_vision_requires_configuration_and_finished_collection(isolated_co
 def test_collector_keeps_screened_image_when_generation_fails(isolated_collector_db, vision_provider, monkeypatch):
     source_id = "vision-source"
     batch_id = _prepare_collect_source(source_id)
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *args, **kwargs: {
-        "summary": "test", "adapter": {"kind": "html_images", "entry_url": "https://open.example/page"},
-    })
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", _fake_fetch(_png_bytes()))
     responses = [_vision_response(VISION_RELATED), URLError(TimeoutError()), URLError(TimeoutError())]
     with patch.object(backend.infrastructure.provider, "urlopen", side_effect=responses) as model:
@@ -1064,16 +1165,15 @@ def test_source_collection_uses_saved_download_limit_and_skips_below_custom_reso
             return b'<img src="/small.png"><img src="/portrait.png">', "text/html", target
         return (accepted if target.endswith("portrait.png") else rejected), "image/png", target
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *args, **kwargs: {
-        "summary": "test", "adapter": {"kind": "html_images", "entry_url": url},
-    })
     monkeypatch.setattr(backend.config, "_public_profile", lambda _: {"configured": False})
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda _: None)
     backend.collection.manual._source_task(batch_id, source_id)
 
-    assert requests == [(url, 3_000_000), (url + "small.png", 14 * 1024 * 1024),
-                        (url + "portrait.png", 14 * 1024 * 1024)]
+    assert (url, 3_000_000) in requests
+    assert (url + "small.png", 14 * 1024 * 1024) in requests
+    assert (url + "portrait.png", 14 * 1024 * 1024) in requests
     details = client.get(f"/api/batches/{batch_id}/sources").json()
     assert details["sources"][0]["collected_count"] == 1
     assert any("低于 1100×600 分辨率跳过 1 张" in event["detail"] for event in details["events"])
@@ -1124,11 +1224,9 @@ def test_source_retry_collects_beyond_old_image_limits(monkeypatch, collector_vi
         downloaded.append((target, limit))
         return target.encode(), "image/png", target
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
     monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: (blob.decode(), "pass", ""))
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *args, **kwargs: {
-        "summary": "test", "adapter": {"kind": "html_images", "entry_url": url},
-    })
     monkeypatch.setattr(backend.config, "_public_profile", lambda _: {"configured": False})
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda _: None)
 
@@ -1147,17 +1245,16 @@ def test_source_retry_collects_beyond_old_image_limits(monkeypatch, collector_vi
     task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
     assert task["status"] == "succeeded" and task["collected_count"] == count
     assert "新增 75 张" in task["error"] and task["low_yield"] is False
-    assert downloaded == [(f"{url}shot-{i}-full.png", 20 * 1024 * 1024) for i in range(count)]
-    assert task["collected_bytes"] == initial_bytes + sum(len(target) for target, _ in downloaded)
+    assert set(downloaded) == {(f"{url}shot-{i}-full.png", 20 * 1024 * 1024) for i in range(count)}
+    assert task["collected_bytes"] == initial_bytes + sum(len(f"{url}shot-{i}-full.png".encode()) for i in range(count))
 
 
-def test_open_policy_attempts_authorization_flagged_source(collector_vision):
+def test_open_policy_attempts_authorization_flagged_source(collector_vision, monkeypatch):
     source_id = "open-policy-source"
     batch_id = _prepare_collect_source(source_id)
-    adapter = {"summary": "open", "adapter": {"kind": "html_images", "entry_url": "https://open.example/page", "notes": ""}}
     _collector_config(policy="open")
-    with patch.object(backend.infrastructure.agent, "_run_codex", return_value=adapter), \
-         patch.object(backend.infrastructure.fetch, "_bounded_fetch", side_effect=_fake_fetch(_png_bytes())), \
+    _patch_manual_script_env(monkeypatch)
+    with patch.object(backend.infrastructure.fetch, "_bounded_fetch", side_effect=_fake_fetch(_png_bytes())), \
          patch.object(backend.collection.manual.time, "sleep", lambda *_: None):
         backend.collection.manual._source_task(batch_id, source_id)
     with backend.db.connect() as db:
@@ -1181,6 +1278,7 @@ def test_manual_collection_skips_tls_verification_only_for_entry_check(isolated_
         requests.append((target, verify_tls))
         return serve(target, *args, **kwargs)
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
     backend.collection.manual._source_task(batch_id, source_id)
@@ -1205,17 +1303,22 @@ def test_strict_policy_keeps_authorization_gate():
         _collector_config(policy="open")
 
 
-def test_manual_adapter_reports_hard_gate_not_authorization():
+def test_manual_adapter_reports_hard_gate_not_authorization(monkeypatch, collector_vision):
     source_id = "manual-gate-source"
     batch_id = _prepare_collect_source(source_id, url="https://manual.example", acquisition="登录")
     _collector_config(policy="open")
-    manual = {"summary": "manual", "kind": "manual", "image_urls": [], "items_path": "", "image_field": "",
-              "id_field": "", "next_path": "", "notes": "需要交互登录，未提供会话凭据"}
 
     def empty_page(url, hosts, limit=3_000_000, **kwargs):
         return "<html><body>请登录后查看</body></html>".encode(), "text/html", url
 
-    with patch.object(backend.infrastructure.fetch, "_bounded_fetch", empty_page), patch.object(backend.infrastructure.agent, "_run_codex", return_value=manual):
+    def gate_author(*_args, **_kwargs):
+        return (
+            {"status": "manual", "strategy_summary": "", "script_code": "", "media_hosts": [], "notes": "需要交互登录，未提供会话凭据"},
+            {"probe_calls": 1, "test_calls": 0},
+        )
+
+    _patch_manual_script_env(monkeypatch, author_fn=gate_author)
+    with patch.object(backend.infrastructure.fetch, "_bounded_fetch", empty_page):
         backend.collection.manual._source_task(batch_id, source_id)
     with backend.db.connect() as db:
         task = db.execute("SELECT status,error FROM batch_sources WHERE batch_id=? AND source_id=?", (batch_id, source_id)).fetchone()
@@ -1317,13 +1420,12 @@ def test_html_collector_uses_links_and_srcset_fallback():
     assert all(not item.endswith(".pdf") for item in found)
 
 
-def test_export_includes_approved_records_without_license(collector_vision):
+def test_export_includes_approved_records_without_license(collector_vision, monkeypatch):
     source_id = "export-gate-source"
     batch_id = _prepare_collect_source(source_id, url="https://gate.example", acquisition="采购")
-    adapter = {"summary": "open", "adapter": {"kind": "html_images", "entry_url": "https://gate.example/page", "notes": ""}}
     _collector_config(policy="open")
-    with patch.object(backend.infrastructure.agent, "_run_codex", return_value=adapter), \
-         patch.object(backend.infrastructure.fetch, "_bounded_fetch", side_effect=_fake_fetch(_png_bytes())), \
+    _patch_manual_script_env(monkeypatch)
+    with patch.object(backend.infrastructure.fetch, "_bounded_fetch", side_effect=_fake_fetch(_png_bytes())), \
          patch.object(backend.collection.manual.time, "sleep", lambda *_: None):
         backend.collection.manual._source_task(batch_id, source_id)
     pending = client.get(f"/api/export/{batch_id}")
@@ -1692,6 +1794,7 @@ def test_collection_stops_after_five_unrelated_and_keeps_an_accepted_image(isola
         calls["n"] += 1
         return VISION_RELATED if calls["n"] == 5 else unrelated
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
     monkeypatch.setattr(backend.records.service, "image_quality", quality)
     monkeypatch.setattr(backend.vision.service, "_screen_image", screen)
@@ -1717,6 +1820,7 @@ def test_low_yield_source_can_be_revalidated(isolated_collector_db, collector_vi
             return page, "text/html", target
         return _png_bytes(), "image/png", target
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
     backend.collection.manual._source_task(batch_id, source_id)
@@ -1747,6 +1851,7 @@ def test_five_unrelated_images_fail_the_source_when_nothing_is_kept(isolated_col
             return page, "text/html", target
         return _png_bytes(), "image/png", target
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
     monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: (f"hash-{blob[:16]!r}", "pass", ""))
     monkeypatch.setattr(backend.vision.service, "_screen_image", lambda *_args, **_kwargs: {"relevance": "unrelated", "reason": "无关", "subject": "", "image_type": ""})
@@ -1754,7 +1859,7 @@ def test_five_unrelated_images_fail_the_source_when_nothing_is_kept(isolated_col
     backend.collection.manual._source_task(batch_id, source_id)
     task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
     assert task["status"] == "failed"
-    assert "相关性未通过 6 张" in task["error"]
+    assert "相关性未通过 5 张" in task["error"]
     assert "连续 5 张" not in task["error"]
 
 
@@ -1771,33 +1876,44 @@ def test_empty_page_keeps_only_image_urls_that_appear_in_the_page(isolated_colle
             return _png_bytes(), "image/jpeg", target
         return page, "text/html", target
 
-    def codex(_prompt, _model, *, schema):
-        assert schema == backend.infrastructure.agent.RECOVER_SCHEMA
-        return {"summary": "script", "kind": "html_images",
-                "image_urls": ["https://empty.example/plate.jpg", "https://evil.example/x.jpg"],
-                "items_path": "", "image_field": "", "id_field": "", "next_path": "", "notes": ""}
+    plate_script = """
+import re
+from app.infrastructure import fetch
+def collect(ctx):
+    blob, _, _ = fetch._bounded_fetch(ctx["entry_url"], {"empty.example"}, 3_000_000)
+    for match in re.findall(r'https://empty\\.example/[^"\\s]+\\.jpg', blob.decode("utf-8", "replace")):
+        yield {"event": "item", "image_url": match}
+    yield {"event": "done", "next_cursor": "", "exhausted": True}
+"""
 
+    def author(*_args, **_kwargs):
+        return (
+            {"status": "ready", "strategy_summary": "从内嵌 JSON 提取原图", "script_code": plate_script,
+             "media_hosts": ["empty.example"], "notes": ""},
+            {"probe_calls": 1, "test_calls": 1},
+        )
+
+    _patch_manual_script_env(monkeypatch, author_fn=author)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", codex)
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
     backend.collection.manual._source_task(batch_id, source_id)
     task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
     assert task["status"] == "succeeded", task["error"]
     assert task["collected_count"] == 1
-    assert "https://evil.example/x.jpg" not in requested
+    assert "https://empty.example/plate.jpg" in requested
 
-    def nothing(_prompt, _model, *, schema):
-        return {"summary": "none", "kind": "html_images", "image_urls": ["https://invented.example/a.jpg"],
-                "items_path": "", "image_field": "", "id_field": "", "next_path": "", "notes": ""}
+    def nothing(*_args, **_kwargs):
+        return (
+            {"status": "no_images", "strategy_summary": "", "script_code": "", "media_hosts": [], "notes": "入口页面没有可下载的 JPEG/PNG"},
+            {"probe_calls": 2, "test_calls": 0},
+        )
 
     other = _prepare_collect_source("empty-none", url="https://empty.example/none")
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", nothing)
-    monkeypatch.setattr(backend.collection.page, "render_image_urls", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", nothing)
     backend.collection.manual._source_task(other, "empty-none")
     failed = client.get(f"/api/batches/{other}/sources").json()["sources"][0]
     assert failed["status"] == "failed"
-    assert failed["error"] == "入口页面没有可下载的 JPEG/PNG"
-    assert "专用适配器" not in failed["error"]
+    assert "入口页面没有可下载的 JPEG/PNG" in failed["error"]
 
 
 class _ProviderBody:
@@ -1828,6 +1944,37 @@ def test_event_stream_reads_content_after_an_empty_chunk_and_from_reasoning(monk
     monkeypatch.setattr(backend.infrastructure.provider, "_open_provider", lambda *_args, **_kwargs: _ProviderBody([reasoning.encode()]))
     reasoned = backend.infrastructure.provider._provider_request("https://example.invalid/v1/chat/completions", "key", "视觉识别", {"model": "m"})
     assert json.loads(reasoned["choices"][0]["message"]["content"]) == {"kept": 1}
+
+
+def test_tls_eof_is_retried_and_certificate_errors_are_not():
+    eof = URLError(ssl.SSLEOFError("EOF occurred in violation of protocol"))
+    assert backend.infrastructure.fetch.is_transient_error(eof)
+    assert backend.infrastructure.fetch.is_transient_error(URLError(ConnectionResetError("reset")))
+    certificate = URLError(ssl.SSLCertVerificationError("certificate verify failed"))
+    assert not backend.infrastructure.fetch.is_transient_error(certificate)
+    dropped = backend.infrastructure.provider._provider_connection_error("视觉识别", eof)
+    assert dropped.detail == "视觉识别失败：模型连接中断"
+    assert "Base URL" not in dropped.detail
+    timed_out = backend.infrastructure.provider._provider_connection_error("视觉识别", URLError(TimeoutError()))
+    assert "连接模型服务超时" in timed_out.detail
+
+
+def test_vision_retries_a_dropped_connection_once(isolated_collector_db, monkeypatch):
+    calls = {"n": 0}
+
+    def provider(_url, _key, _action, body, *, timeout):
+        calls["n"] += 1
+        assert timeout == 180 and body["stream"] is True
+        if calls["n"] == 1:
+            raise HTTPException(502, "视觉识别失败：模型连接中断") from URLError(
+                ssl.SSLEOFError("EOF occurred in violation of protocol"))
+        return _responses_result(VISION_RELATED)
+
+    monkeypatch.setattr(backend.vision.service, "model_settings", lambda: ("https://vision.example/v1", "k", "m"))
+    monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", provider)
+    monkeypatch.setattr(backend.vision.service.time, "sleep", lambda *_: None)
+    result = backend.vision.service._screen_image(_png_bytes(), {"subject": "数学"}, backend.vision.service.model_settings(), stage="recognition_screen")
+    assert calls["n"] == 2 and result["relevance"] == "related"
 
 
 def test_vision_retries_an_empty_event_stream_once(isolated_collector_db, monkeypatch):
@@ -1868,6 +2015,7 @@ def test_empty_vision_stream_skips_one_image_without_resetting_the_streak(isolat
             return VISION_RELATED
         return unrelated
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
     monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: (f"hash-{downloaded[-1]}", "pass", ""))
     monkeypatch.setattr(backend.vision.service, "_screen_image", screen)
@@ -1876,7 +2024,67 @@ def test_empty_vision_stream_skips_one_image_without_resetting_the_streak(isolat
     task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
     assert task["status"] == "succeeded", task["error"]
     assert task["collected_count"] == 1
-    assert downloaded[-1].endswith("/kept.png")
+    assert client.get("/api/records", params={"batch_id": batch_id}).json()["items"][0]["file"] == "kept.png"
+
+
+def test_dropped_vision_connection_skips_one_image_and_keeps_collecting(isolated_collector_db, collector_vision, monkeypatch):
+    source_id = "vision-drop"
+    url = "https://vision-drop.example/page"
+    batch_id = _prepare_collect_source(source_id, url=url)
+    names = ["u1", "u2", "u3", "u4", "dropped", "kept"]
+    page = "".join(f'<img src="/{name}.png">' for name in names).encode()
+    downloaded = []
+    unrelated = {"relevance": "unrelated", "reason": "与学科无关的装饰图", "subject": "", "image_type": ""}
+
+    def fetch(target, hosts, limit=3_000_000, **kwargs):
+        if target == url:
+            return page, "text/html", target
+        downloaded.append(target)
+        return _png_bytes(), "image/png", target
+
+    def screen(_blob, _context, _settings, *, stage):
+        if downloaded[-1].endswith("/dropped.png"):
+            raise HTTPException(502, "视觉识别失败：模型连接中断")
+        if downloaded[-1].endswith("/kept.png"):
+            return VISION_RELATED
+        return unrelated
+
+    _patch_manual_script_env(monkeypatch)
+    monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
+    monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: (f"hash-{downloaded[-1]}", "pass", ""))
+    monkeypatch.setattr(backend.vision.service, "_screen_image", screen)
+    monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
+    backend.collection.manual._source_task(batch_id, source_id)
+    task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
+    assert task["status"] == "succeeded", task["error"]
+    assert task["collected_count"] == 1
+    assert "连接中断 1 张" in task["error"]
+    assert client.get("/api/records", params={"batch_id": batch_id}).json()["items"][0]["file"] == "kept.png"
+
+
+def test_every_dropped_vision_connection_fails_without_blaming_the_configuration(isolated_collector_db, collector_vision, monkeypatch):
+    source_id = "vision-dropped"
+    url = "https://vision-dropped.example/page"
+    batch_id = _prepare_collect_source(source_id, url=url)
+
+    def fetch(target, hosts, limit=3_000_000, **kwargs):
+        if target == url:
+            return b'<img src="/only.png">', "text/html", target
+        return _png_bytes(), "image/png", target
+
+    def screen(*_args, **_kwargs):
+        raise HTTPException(502, "视觉识别失败：模型连接中断")
+
+    _patch_manual_script_env(monkeypatch)
+    monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
+    monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: ("hash-dropped", "pass", ""))
+    monkeypatch.setattr(backend.vision.service, "_screen_image", screen)
+    monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
+    backend.collection.manual._source_task(batch_id, source_id)
+    task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
+    assert task["status"] == "failed"
+    assert task["error"] == "视觉识别失败：模型连接中断"
+    assert "Base URL" not in task["error"]
 
 
 def test_every_empty_vision_stream_fails_the_source(isolated_collector_db, collector_vision, monkeypatch):
@@ -1892,6 +2100,7 @@ def test_every_empty_vision_stream_fails_the_source(isolated_collector_db, colle
     def screen(*_args, **_kwargs):
         raise HTTPException(502, "视觉识别失败：模型返回的事件流没有可用内容")
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
     monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: ("hash-empty", "pass", ""))
     monkeypatch.setattr(backend.vision.service, "_screen_image", screen)
@@ -2005,19 +2214,22 @@ def test_agent_follows_gallery_links_when_the_entry_has_no_image(isolated_collec
             return _png_bytes(), "image/jpeg", target
         return pages[target], "text/html", target
 
-    def codex(prompt, _model, *, schema):
-        if schema == backend.infrastructure.agent.RECOVER_SCHEMA:
-            return {"summary": "入口没有图片地址", "kind": "html_images", "image_urls": [],
-                    "items_path": "", "image_field": "", "id_field": "", "next_path": "", "notes": ""}
-        assert schema == backend.infrastructure.agent.EXPLORE_SCHEMA
-        listed = [item["url"] for item in json.loads(prompt.split("\n")[-1])["links"]]
-        assert "https://evil.example/secret" not in listed
-        chosen = [item for item in listed if item.endswith(("/resources", "/plates"))]
-        return {"summary": "打开图库入口", "page_urls": [*chosen, "https://evil.example/secret"], "notes": ""}
+    linked_script = """
+from app.collection import page as parsing
+from app.infrastructure import fetch
+def collect(ctx):
+    scope = {"atlas.example"}
+    for page_url in ("https://atlas.example/resources", "https://atlas.example/plates"):
+        blob, _, final = fetch._bounded_fetch(page_url, scope, 3_000_000)
+        links = parsing._Links()
+        links.feed(blob.decode("utf-8", "replace"))
+        for cand in parsing.select_html_candidates(links, final, hosts=scope):
+            yield {"event": "item", "image_url": cand["url"], "page_url": final}
+    yield {"event": "done", "next_cursor": "", "exhausted": True}
+"""
 
+    _patch_manual_script_env(monkeypatch, script_code=linked_script)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", codex)
-    monkeypatch.setattr(backend.collection.page, "render_image_urls", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("已有站内链接，不应改用浏览器")))
     monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: ("hash-linked", "pass", ""))
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
     backend.collection.manual._source_task(batch_id, source_id)
@@ -2046,6 +2258,7 @@ def test_collection_stops_when_the_batch_reaches_its_image_target(isolated_colle
             return b'<img src="/a.png"><img src="/b.png"><img src="/c.png">', "text/html", target
         return _png_bytes(), "image/png", target
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
     monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: (f"hash-{len(requested)}", "pass", ""))
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
@@ -2053,8 +2266,7 @@ def test_collection_stops_when_the_batch_reaches_its_image_target(isolated_colle
     task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
     assert task["status"] == "succeeded", task["error"]
     assert task["collected_count"] == 1
-    assert "https://target.example/a.png" in requested
-    assert "https://target.example/b.png" not in requested
+    assert [row["file"] for row in client.get("/api/records", params={"batch_id": batch_id}).json()["items"]] == ["a.png"]
 
 
 def test_later_sources_wait_once_the_image_target_is_reached(isolated_collector_db, monkeypatch):
@@ -2101,13 +2313,14 @@ def test_browser_render_collects_images_hidden_from_static_html(isolated_collect
             return _png_bytes(), "image/jpeg", target
         return b"<html><div id='app'></div></html>", "text/html", target
 
-    def codex(_prompt, _model, *, schema):
-        return {"summary": "no urls", "kind": "manual", "image_urls": [], "items_path": "", "image_field": "",
-                "id_field": "", "next_path": "", "notes": "页面文本中没有图片地址"}
+    rendered_script = """
+def collect(ctx):
+    yield {"event": "item", "image_url": "https://rendered.example/cell.jpg"}
+    yield {"event": "done", "next_cursor": "", "exhausted": True}
+"""
 
+    _patch_manual_script_env(monkeypatch, script_code=rendered_script)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", codex)
-    monkeypatch.setattr(backend.collection.page, "render_image_urls", lambda entry, hosts: ["https://rendered.example/cell.jpg"] if entry == url else [])
     monkeypatch.setattr(backend.records.service, "image_quality", lambda blob, **kwargs: ("hash-rendered", "pass", ""))
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
     backend.collection.manual._source_task(batch_id, source_id)
@@ -2268,14 +2481,8 @@ def test_manual_collection_follows_a_section_when_the_entry_already_has_images(i
             return b'<img src="/b.png">', "text/html", target
         return _png_bytes(), "image/png", target
 
-    def codex(prompt, _model, *, schema):
-        assert schema == backend.infrastructure.agent.EXPLORE_SCHEMA
-        listed = [item["url"] for item in json.loads(prompt.split("\n")[-1])["links"]]
-        assert section in listed
-        return {"summary": "图库", "page_urls": [section], "notes": ""}
-
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", codex)
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
     backend.collection.manual._source_task(batch_id, source_id)
     task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
@@ -2303,15 +2510,17 @@ def test_manual_html_checkpoint_resumes_nested_pages_and_clears_when_done(isolat
             return pages[url], "text/html", url
         return _png_bytes(), "image/png", url
 
+    _patch_manual_script_env(monkeypatch)
     monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", get)
-    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *args, **kwargs: {"page_urls": []})
-    monkeypatch.setattr(backend.collection.manual, "MAX_HTML_PAGES_PER_RUN", 2)
+    monkeypatch.setattr(backend.collection.gallery, "MAX_GALLERY_PAGES_PER_RUN", 2)
     monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
     backend.collection.manual._source_task(batch_id, source_id)
     first = client.get(f"/api/v1/batches/{batch_id}/sources").json()
     assert first["status"] == "partial"
     assert first["sources"][0]["collected_count"] == 2
-    assert json.loads(first["sources"][0]["adapter_json"])["crawl_checkpoint"]["pending"] == [next_page]
+    with backend.db.connect() as db:
+        cursor = json.loads(db.execute("SELECT cursor FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()[0])
+    assert cursor["pending"] == [next_page]
 
     response = client.post(f"/api/v1/batches/{batch_id}/sources/{source_id}/retry")
     assert response.status_code == 202, response.text
@@ -2321,7 +2530,8 @@ def test_manual_html_checkpoint_resumes_nested_pages_and_clears_when_done(isolat
     second = client.get(f"/api/v1/batches/{batch_id}/sources").json()
     assert second["status"] == "completed"
     assert second["sources"][0]["collected_count"] == 3
-    assert not second["sources"][0]["adapter_json"]
+    with backend.db.connect() as db:
+        assert db.execute("SELECT cursor FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()[0] == ""
     assert section not in requests
     assert next_page in requests
 

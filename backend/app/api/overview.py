@@ -2,7 +2,7 @@ import shutil
 
 from .. import config as config_store
 from .. import db as storage
-from ..collection import search
+from ..collection import sandbox, search
 
 def health():
     return {"ok": True, "model_configured": config_store._public_profile("vision")["configured"],
@@ -11,6 +11,8 @@ def health():
 def config():
     return {"agent": config_store._public_profile("agent"), "vision": config_store._public_profile("vision"),
             "codex_cli_available": shutil.which("codex") is not None,
+            "sandbox_configured": sandbox.is_configured(),
+            "sandbox_available": sandbox.is_available(),
             "collector": config_store._collector_options(), "discovery": search.config()}
 
 def dashboard():

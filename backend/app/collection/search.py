@@ -336,7 +336,7 @@ def _active_source(db: storage.Transaction, source_id: str) -> bool:
 
 def check_manual_source(db: storage.Transaction, source_id: str) -> None:
     gallery = db.execute("SELECT state FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()
-    if gallery and gallery["state"] != "legacy":
+    if gallery and gallery["state"] not in {"legacy", "failed"}:
         raise BusinessError(409, "该图库已纳入来源台账，请从台账发起续采或重新验证")
     if gallery and _active_source(db, source_id):
         raise BusinessError(409, "该图库已有采集任务")

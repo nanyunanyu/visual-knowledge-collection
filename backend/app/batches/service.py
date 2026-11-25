@@ -69,7 +69,7 @@ def _resolve_pasted_urls(db, urls: list[str]) -> list[str]:
             if status == "needs_review" or not source_id:
                 raise BusinessError(409, f"{line.url}：{reason or '无法写入来源台账'}")
         gallery = db.execute("SELECT state FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()
-        if gallery and gallery["state"] != "legacy":
+        if gallery and gallery["state"] not in {"legacy", "failed"}:
             raise BusinessError(409, f"该图库已纳入来源台账，请从台账发起续采或重新验证：{line.url}")
         if db.execute("SELECT 1 FROM batch_sources WHERE source_id=? AND status IN ('queued','running') LIMIT 1",
                       (source_id,)).fetchone():

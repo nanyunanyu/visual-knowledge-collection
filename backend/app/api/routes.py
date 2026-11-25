@@ -5,6 +5,7 @@ from .. import config as settings
 from ..batches import projects, service as batches
 from ..collection import runs, search
 from ..infrastructure import provider
+from ..repositories import gallery as gallery_repo
 from . import overview
 from ..records import service as records
 from ..vision import service as vision
@@ -81,4 +82,6 @@ ROUTES = [
     ('/sources/resume-ready', 'POST', runs.resume_ready_sources, {'status_code': 202}),
     ('/sources/{source_id}/run', 'POST', runs.run_source, {'status_code': 202}),
     ('/sources/{source_id}/schedule', 'PATCH', runs.pause_source, {}),
+    ('/sources/{source_id}/adapter', 'GET', gallery_repo.get_source_adapter, {}),
+    ('/sources/{source_id}/adapter', 'PATCH', gallery_repo.toggle_source_adapter, {}),
 ]

@@ -1,6 +1,7 @@
 import os
 
 from celery import Celery
+from celery.signals import worker_ready
 
 from . import service
 
@@ -23,3 +24,14 @@ def execute(job_id):
 @celery.task(name="workbench.maintain", acks_late=False, soft_time_limit=25, time_limit=30)
 def maintain():
     service.maintain(lambda job_id, queue: execute.apply_async((job_id,), queue=queue, retry=False))
+
+
+@worker_ready.connect
+def _check_sandbox_on_ready(sender=None, **_kwargs):
+    try:
+        from ..collection import sandbox
+
+        if sandbox.sandbox_url():
+            sandbox.check_health()
+    except Exception:
+        pass
