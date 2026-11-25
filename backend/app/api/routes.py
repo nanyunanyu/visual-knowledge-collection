@@ -71,6 +71,7 @@ ROUTES = [
     ('/batches/{batch_id}/resume', 'POST', batches.resume_batch, {}),
     ('/batches/{batch_id}', 'DELETE', batches.delete_batch, {}),
     ('/batches/{batch_id}/sources', 'GET', batches.batch_source_status, {}),
+    ('/batches/{batch_id}/sources/retry', 'POST', batches.retry_sources, {}),
     ('/batches/{batch_id}/sources/{source_id}/retry', 'POST', batches.retry_source, {}),
     ('/batches/{batch_id}/events', 'GET', batches.batch_events, {}),
     ('/config/discovery/search-check', 'POST', search.test_search, {}),

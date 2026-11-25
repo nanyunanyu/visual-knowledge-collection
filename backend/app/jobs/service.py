@@ -108,17 +108,33 @@ def _repair(connection, job, message, record_ids):
                                (message, batch_id))
         return
 
-    if kind.startswith("gallery_"):
+    if kind == "gallery_source":
+        connection.execute("""UPDATE gallery_sources SET state='failed',detail=?
+            WHERE source_id=? AND state IN ('testing','collecting')""", (message, job["source_id"]))
+    elif kind.startswith("gallery_"):
         connection.execute("UPDATE gallery_jobs SET state='failed',detail=? WHERE batch_id=? AND state IN ('queued','running')",
                            (message, batch_id))
         connection.execute("""UPDATE gallery_sources SET state='failed',detail=? WHERE state IN ('testing','collecting') AND
-            source_id IN (SELECT source_id FROM batch_sources WHERE batch_id=? AND status IN ('queued','running'))""",
-                           (message, batch_id))
-    condition = " AND source_id=?" if job["source_id"] else ""
-    parameters = (message, batch_id, job["source_id"]) if condition else (message, batch_id)
+            source_id IN (
+                SELECT bs.source_id FROM batch_sources bs WHERE bs.batch_id=? AND bs.status IN ('queued','running')
+                AND NOT EXISTS (
+                    SELECT 1 FROM jobs j WHERE j.batch_id=bs.batch_id AND j.source_id=bs.source_id
+                    AND j.kind='gallery_source' AND j.status IN ('queued','running') AND j.id!=?
+                )
+            )""", (message, batch_id, job_id))
     task_status = "cancelled" if connection.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()[0] == "cancelled" else "failed"
-    connection.execute(f"""UPDATE batch_sources SET status=?,stage=?,error=?
-        WHERE batch_id=? AND status IN ('queued','running'){condition}""", (task_status, task_status, *parameters))
+    if kind.startswith("gallery_") and not job["source_id"]:
+        connection.execute("""UPDATE batch_sources SET status=?,stage=?,error=?
+            WHERE batch_id=? AND status IN ('queued','running')
+            AND NOT EXISTS (
+                SELECT 1 FROM jobs j WHERE j.batch_id=batch_sources.batch_id AND j.source_id=batch_sources.source_id
+                AND j.kind='gallery_source' AND j.status IN ('queued','running') AND j.id!=?
+            )""", (task_status, task_status, message, batch_id, job_id))
+    else:
+        condition = " AND source_id=?" if job["source_id"] else ""
+        parameters = (task_status, task_status, message, batch_id, job["source_id"]) if condition else (task_status, task_status, message, batch_id)
+        connection.execute(f"""UPDATE batch_sources SET status=?,stage=?,error=?
+            WHERE batch_id=? AND status IN ('queued','running'){condition}""", parameters)
     connection.execute("""UPDATE batches SET status='completed_with_errors' WHERE id=? AND status!='cancelled'
         AND NOT EXISTS (SELECT 1 FROM batch_sources WHERE batch_id=? AND status IN ('queued','running'))""",
                        (batch_id, batch_id))

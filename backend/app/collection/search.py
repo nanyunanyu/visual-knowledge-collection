@@ -429,6 +429,13 @@ def _images_reached(batch_id: str) -> bool:
         return storage.image_target_reached(db, batch_id)
 
 
+def _parallel_source_retry(batch_id: str, source_id: str) -> bool:
+    """True when this source already has its own retry worker and the parent search must not run it too."""
+    with storage.connect() as db:
+        return bool(db.execute("""SELECT 1 FROM jobs WHERE batch_id=? AND source_id=? AND kind='gallery_source'
+            AND status IN ('queued','running')""", (batch_id, source_id)).fetchone())
+
+
 def _run_discovery(job: storage.Row, stop: Event) -> None:
     from . import gallery
     batch_id = job["batch_id"]
@@ -442,6 +449,8 @@ def _run_discovery(job: storage.Row, stop: Event) -> None:
             AND state IN ('testing','collecting') ORDER BY ordinal""", (batch_id,)).fetchall()
     for (source_id,) in pending:
         gallery._check_running(batch_id, stop)
+        if _parallel_source_retry(batch_id, source_id):
+            continue
         if gallery._run_source(batch_id, source_id, "discovery", stop):
             accepted += 1
     round_number = job["search_rounds"]

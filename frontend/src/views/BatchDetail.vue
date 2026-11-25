@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { RefreshRight } from "@element-plus/icons-vue";
@@ -14,6 +14,7 @@ type Detail = {
   vision: VisionSummary;
   target_images: number;
   collected_images: number;
+  retryable_count: number;
 };
 const route = useRoute();
 const router = useRouter();
@@ -22,7 +23,9 @@ const summary = ref<Data | null>(null);
 const detail = ref<Detail | null>(null);
 const error = ref(""), loading = ref(false);
 const taskPage = ref(1), candidatePage = ref(1), pageSize = 100;
-const startingVision = ref(false), stoppingVision = ref(false), resumeOpen = ref(false);
+const startingVision = ref(false), stoppingVision = ref(false), resumeOpen = ref(false), retryingSources = ref(false);
+const sourceTable = ref(), selectedIds = ref<string[]>([]);
+let restoringSelection = false, selectionEpoch = 0;
 const visionStates = (Object.keys(visionLabels) as VisionState[]).filter(key => key !== "not_applicable");
 const batchKind: Record<string, string> = { discovery: "自主探索", incremental: "增量采集", revalidate: "重新验证" };
 const candidateLabels: Record<string, string> = { duplicate: "跳过", testing: "验证中", collecting: "采集中", succeeded: "已采集", partial: "待继续", no_images: "无新增图片", failed: "未通过", cancelled: "已取消" };
@@ -33,6 +36,8 @@ const collected = computed(() => detail.value?.collected_images ?? summary.value
 const target = computed(() => detail.value?.target_images ?? summary.value?.target_images ?? 0);
 const progress = computed(() => target.value ? Math.min(100, Math.round(100 * Number(collected.value) / Number(target.value))) : 0);
 const kindLabel = computed(() => batchKind[summary.value?.kind] || (summary.value?.status === "imported" ? "导入" : "手选来源"));
+const retryBlocked = computed(() => vision.value?.job?.status === "running" || !!error.value || retryingSources.value);
+const retryableCount = computed(() => detail.value?.retryable_count || 0);
 const showVision = computed(() => {
   const item = vision.value;
   return Boolean(item && (Object.keys(item.counts).length || item.job || item.legacy_recheck_count));
@@ -58,9 +63,12 @@ async function refresh() {
   try {
     const result = await api<Detail>(`/batches/${encodeURIComponent(id)}/sources?${params}`);
     if (request !== requestId || id !== batchId.value) return;
+    restoringSelection = true;
     detail.value = result;
     error.value = "";
     if (summary.value) Object.assign(summary.value, { status: result.status, target_images: result.target_images, collected_images: result.collected_images });
+    pruneSelection();
+    await restoreSelection();
   } catch (e) {
     if (request === requestId && id === batchId.value) error.value = (e as Error).message;
   } finally { if (request === requestId) loading.value = false; }
@@ -75,10 +83,60 @@ function start() {
   void refresh();
   timer = window.setInterval(() => void refresh(), 2500);
 }
+function retryable(row: Data) { return ["failed", "partial"].includes(String(row.status)); }
+function pruneSelection() {
+  const known = new Map((detail.value?.sources || []).map(row => [String(row.source_id), String(row.status)]));
+  selectedIds.value = selectedIds.value.filter(id => {
+    const status = known.get(id);
+    return status === undefined || status === "failed" || status === "partial";
+  });
+}
+async function restoreSelection() {
+  const epoch = ++selectionEpoch;
+  restoringSelection = true;
+  await nextTick();
+  if (epoch !== selectionEpoch) return;
+  const table = sourceTable.value;
+  if (table && detail.value) {
+    const chosen = new Set(selectedIds.value);
+    for (const row of detail.value.sources) table.toggleRowSelection?.(row, chosen.has(String(row.source_id)));
+  }
+  await nextTick();
+  if (epoch === selectionEpoch) restoringSelection = false;
+}
+function onSelect(rows: Data[]) {
+  if (restoringSelection) return;
+  const visible = new Set((detail.value?.sources || []).map(row => String(row.source_id)));
+  selectedIds.value = [...selectedIds.value.filter(id => !visible.has(id)), ...rows.map(row => String(row.source_id))];
+}
+async function retrySources(all: boolean) {
+  if (retryBlocked.value) return;
+  const ids = selectedIds.value;
+  const count = all ? retryableCount.value : ids.length;
+  if (!count) return;
+  if (all || count > 1) {
+    try {
+      await ElMessageBox.confirm(`将重新采集 ${count} 个失败或待继续的来源。搜索和视觉模型可能计费。`, all ? "重试全部失败/待继续" : "重试选中来源", { confirmButtonText: "开始重试", cancelButtonText: "取消" });
+    } catch { return; }
+  }
+  if (retryBlocked.value) return;
+  retryingSources.value = true;
+  try {
+    const result = await api<{ queued: number }>(`/batches/${encodeURIComponent(batchId.value)}/sources/retry`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(all ? { all: true } : { source_ids: ids }),
+    });
+    ElMessage.success(`已重新排队 ${result.queued} 个来源`);
+    if (!all) selectedIds.value = selectedIds.value.filter(id => !ids.includes(id));
+    await refresh();
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { retryingSources.value = false; }
+}
 async function retry(row: Data) {
   try {
     await api(`/batches/${encodeURIComponent(batchId.value)}/sources/${encodeURIComponent(row.source_id)}/retry`, { method: "POST" });
     ElMessage.success("已在本批次重新排队");
+    selectedIds.value = selectedIds.value.filter(id => id !== String(row.source_id));
     await refresh();
   } catch (e) { ElMessage.error((e as Error).message); }
 }
@@ -139,7 +197,7 @@ async function exportBatch() {
     a.href = url; a.download = `dataset-${batchId.value.slice(0, 8)}.zip`; a.click(); URL.revokeObjectURL(url);
   } catch (e) { ElMessage.error((e as Error).message); }
 }
-watch(batchId, () => { taskPage.value = 1; candidatePage.value = 1; start(); }, { immediate: true });
+watch(batchId, () => { taskPage.value = 1; candidatePage.value = 1; selectedIds.value = []; start(); }, { immediate: true });
 onUnmounted(() => { stop(); requestId++; });
 </script>
 <template>
@@ -178,15 +236,22 @@ onUnmounted(() => { stop(); requestId++; });
       <el-pagination v-if="detail.discovery.candidate_total > pageSize" v-model:current-page="candidatePage" :page-size="pageSize" :total="detail.discovery.candidate_total" layout="total, prev, pager, next" @current-change="refresh" />
     </section>
     <section v-if="detail.source_total" class="panel">
-      <div class="section-heading"><div><h2>来源进度</h2><p>每个来源独立记录阶段、进度和入库数量。</p></div></div>
-      <el-table :data="detail.sources">
+      <div class="section-heading">
+        <div><h2>来源进度</h2><p>每个来源独立记录阶段、进度和入库数量。失败和待继续的来源可以同时重试。</p></div>
+        <div class="detail-actions">
+          <el-button :loading="retryingSources" :disabled="retryBlocked || !selectedIds.length" @click="retrySources(false)">重试选中</el-button>
+          <el-button type="primary" :icon="RefreshRight" :loading="retryingSources" :disabled="retryBlocked || !retryableCount" @click="retrySources(true)">重试全部失败/待继续<span v-if="retryableCount">（{{ retryableCount }}）</span></el-button>
+        </div>
+      </div>
+      <el-table ref="sourceTable" :data="detail.sources" row-key="source_id" @selection-change="onSelect">
+        <el-table-column type="selection" width="42" :selectable="(row: Data) => retryable(row) && vision?.job?.status !== 'running'" />
         <el-table-column label="来源" min-width="180" show-overflow-tooltip><template #default="{ row }"><a v-if="sourceHref(row.url)" class="text-link" :href="sourceHref(row.url)" target="_blank" rel="noopener noreferrer">{{ row.name }}</a><span v-else>{{ row.name }}</span></template></el-table-column>
         <el-table-column prop="stage" label="阶段" width="120" />
         <el-table-column label="状态" width="120"><template #default="{ row }"><el-tag :type="statusType[row.status] || 'info'">{{ statusText[row.status] || row.status }}</el-tag></template></el-table-column>
         <el-table-column label="进度" width="160"><template #default="{ row }"><el-progress :percentage="row.progress || 0" /></template></el-table-column>
         <el-table-column prop="collected_count" label="已入库" width="90" />
         <el-table-column prop="error" label="错误/说明" min-width="220" show-overflow-tooltip />
-        <el-table-column label="操作" width="110"><template #default="{ row }"><el-button v-if="['failed','partial'].includes(row.status)" link type="primary" :disabled="vision?.job?.status === 'running'" @click="retry(row)">{{ row.status === "partial" ? "继续采集" : "重试来源" }}</el-button></template></el-table-column>
+        <el-table-column label="操作" width="110"><template #default="{ row }"><el-button v-if="retryable(row)" link type="primary" :disabled="retryBlocked" @click="retry(row)">{{ row.status === "partial" ? "继续采集" : "重试来源" }}</el-button></template></el-table-column>
       </el-table>
       <el-pagination v-if="detail.source_total > pageSize" v-model:current-page="taskPage" :page-size="pageSize" :total="detail.source_total" layout="total, prev, pager, next" @current-change="refresh" />
     </section>

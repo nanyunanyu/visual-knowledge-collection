@@ -55,6 +55,10 @@ def _agent_reasoning_effort() -> str:
     value = _stored_setting("agent.reasoning_effort", "high").strip().lower()
     return value if value in AGENT_REASONING_EFFORTS else "high"
 
+def _vision_reasoning_effort() -> str:
+    value = _stored_setting("vision.reasoning_effort", "high").strip().lower()
+    return value if value in AGENT_REASONING_EFFORTS else "high"
+
 def _collector_policy() -> str:
     """open: 任意来源都尝试采集，许可判断后移到导出闸门；strict: 保留旧的关键词拦截。"""
     value = _stored_setting("collector.policy", "open").strip().lower()
@@ -138,6 +142,8 @@ def _public_profile(kind: str) -> dict[str, Any]:
     }
     if kind == "agent":
         profile["reasoning_effort"] = _agent_reasoning_effort()
+    elif kind == "vision":
+        profile["reasoning_effort"] = _vision_reasoning_effort()
     return profile
 
 def _provider_base_url(value: str) -> str:
@@ -166,6 +172,7 @@ def _save_profile(kind: str, payload: AgentSettingsInput | VisionSettingsInput) 
                      reasoning_effort=payload.reasoning_effort or _agent_reasoning_effort())
     else:
         pairs["model"] = payload.model.strip()
+        pairs["reasoning_effort"] = payload.reasoning_effort or _vision_reasoning_effort()
     with storage.connect() as db:
         for key, value in pairs.items():
             db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"{kind}.{key}", value))
@@ -198,6 +205,7 @@ class VisionSettingsInput(BaseModel):
     api_key: str = Field(default="", max_length=8192)
     clear_api_key: bool = False
     model: str = Field(min_length=1, max_length=200)
+    reasoning_effort: ReasoningEffort | None = None
 
 class CollectorInput(BaseModel):
     policy: str = Field(default="open", pattern="^(open|strict)$")

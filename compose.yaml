@@ -68,7 +68,7 @@ services:
       retries: 24
   collector:
     <<: *backend
-    command: [celery, -A, app.jobs.celery_app, worker, -Q, collection, -c, "4", -l, INFO, -n, "collection@%h"]
+    command: [celery, -A, app.jobs.celery_app, worker, -Q, collection, -c, "8", -l, INFO, -n, "collection@%h"]
     init: true
     security_opt:
       - seccomp=./deploy/browser-seccomp.json
@@ -76,7 +76,7 @@ services:
     shm_size: 512m
   vision:
     <<: *backend
-    command: [celery, -A, app.jobs.celery_app, worker, -Q, vision, -c, "4", -l, INFO, -n, "vision@%h"]
+    command: [celery, -A, app.jobs.celery_app, worker, -Q, vision, -c, "8", -l, INFO, -n, "vision@%h"]
     init: true
   maintenance:
     <<: *backend

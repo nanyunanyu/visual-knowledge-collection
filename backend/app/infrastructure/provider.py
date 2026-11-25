@@ -110,6 +110,122 @@ def _completion_from_event_stream(raw: str, action: str) -> dict:
         raise BusinessError(502, f"{action}失败：模型返回的事件流没有可用内容")
     return {"choices": [{"message": {"content": text}}], "usage": usage or {}}
 
+def _output_texts(output) -> tuple[str, str]:
+    """Return message text and reasoning text from a Responses output list."""
+    messages: list[str] = []
+    reasoning: list[str] = []
+    if not isinstance(output, list):
+        return "", ""
+    for item in output:
+        if not isinstance(item, dict):
+            continue
+        parts = item.get("content") if isinstance(item.get("content"), list) else []
+        if item.get("type") == "reasoning" and isinstance(item.get("summary"), list):
+            parts = [*item["summary"], *parts]
+        for part in parts:
+            if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                continue
+            if item.get("type") == "reasoning":
+                reasoning.append(part["text"])
+            elif part.get("type") in {None, "output_text", "text"}:
+                messages.append(part["text"])
+    return "".join(messages).strip(), "".join(reasoning).strip()
+
+
+def _choose_answer(text: str, reasoning: str) -> str:
+    reasoned = _json_object_text(reasoning)
+    if not text:
+        return reasoned
+    if _json_object_text(text) or not reasoned:
+        return text
+    try:
+        parsed = json.loads(reasoned)
+    except ValueError:
+        return text
+    return reasoned if isinstance(parsed, dict) else text
+
+
+def response_answer(result: dict) -> str:
+    text, reasoning = _output_texts(result.get("output"))
+    return _choose_answer(text, reasoning)
+
+
+def normalized_usage(reported) -> dict:
+    if not isinstance(reported, dict):
+        return {}
+    usage = dict(reported)
+    prompt = reported.get("prompt_tokens", reported.get("input_tokens"))
+    completion = reported.get("completion_tokens", reported.get("output_tokens"))
+    if type(prompt) is int:
+        usage["prompt_tokens"] = prompt
+    if type(completion) is int:
+        usage["completion_tokens"] = completion
+    return usage
+
+
+def _event_payloads(raw: str) -> list[dict]:
+    events = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line.removeprefix("data:").strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _responses_stream(events: list[dict]) -> bool:
+    for event in events:
+        kind = event.get("type")
+        if isinstance(kind, str) and kind.startswith("response."):
+            return True
+        if isinstance(event.get("output"), list):
+            return True
+    return False
+
+
+def _responses_from_events(events: list[dict], action: str) -> dict:
+    deltas: list[str] = []
+    reasoning_deltas: list[str] = []
+    output = None
+    usage = None
+    status = None
+    for event in events:
+        kind = event.get("type")
+        if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
+            deltas.append(event["delta"])
+        if kind in {"response.reasoning_text.delta", "response.reasoning_summary_text.delta"} and isinstance(event.get("delta"), str):
+            reasoning_deltas.append(event["delta"])
+        response = event.get("response") if isinstance(event.get("response"), dict) else event
+        if isinstance(response.get("output"), list):
+            output = response["output"]
+        if isinstance(response.get("usage"), dict):
+            usage = response["usage"]
+        if isinstance(response.get("status"), str):
+            status = response["status"]
+    text, reasoning = _output_texts(output)
+    streamed = "".join(deltas).strip()
+    if streamed and len(streamed) >= len(text):
+        text = streamed
+    if reasoning_deltas:
+        reasoning = f"{reasoning}{''.join(reasoning_deltas)}".strip()
+    answer = _choose_answer(text, reasoning)
+    if not events or not answer:
+        raise BusinessError(502, f"{action}失败：模型返回的事件流没有可用内容")
+    return {
+        "status": status or "completed",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": answer}]}],
+        "usage": normalized_usage(usage),
+    }
+
+
 def _read_provider_body(response, limit: int = 8_000_000) -> bytes:
     """Read until the stream ends or a done marker, so one large event cannot drop the rest."""
     chunks: list[bytes] = []
@@ -137,7 +253,8 @@ def _provider_request(url: str, api_key: str, action: str, body: dict | None = N
             content_type = header_map.get("content-type", "") if header_map is not None else ""
             text = raw.decode("utf-8", "replace")
             if "text/event-stream" in content_type.lower() or text.lstrip().startswith("data:"):
-                result = _completion_from_event_stream(text, action)
+                events = _event_payloads(text)
+                result = _responses_from_events(events, action) if _responses_stream(events) else _completion_from_event_stream(text, action)
             else:
                 result = json.loads(text)
     except BusinessError:
@@ -212,13 +329,15 @@ def test_model_config(kind: str, payload: ProviderTestInput):
     image = io.BytesIO()
     Image.new("RGB", (64, 64), "white").save(image, format="PNG")
     encoded = base64.b64encode(image.getvalue()).decode("ascii")
-    result = _provider_request(base + "/chat/completions", key, "视觉模型连接检查", {
-        "model": model, "stream": True, "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "Name the color in one word."},
-            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+    effort = payload.reasoning_effort or config_store._vision_reasoning_effort()
+    result = _provider_request(base + "/responses", key, "视觉模型连接检查", {
+        "model": model, "store": False, "max_output_tokens": 32,
+        "reasoning": {"effort": effort},
+        "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "Name the color in one word."},
+            {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"},
         ]}],
     })
-    choices = result.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
-        raise BusinessError(502, "视觉模型连接检查失败：服务未返回兼容的 Chat Completions 结果")
+    if not isinstance(result.get("output"), list) or result.get("status") not in {"completed", "incomplete"}:
+        raise BusinessError(502, "视觉模型连接检查失败：服务未返回兼容的 Responses 结果")
     return {"ok": True, "message": "视觉模型连接正常，已接受测试图片。"}

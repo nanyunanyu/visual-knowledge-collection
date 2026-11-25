@@ -131,20 +131,21 @@ reason 用中文说明判定依据。相关时必须点出一个明确的主知�
     body = {
         # This gateway returns an empty event stream when streaming is off, and only
         # generates text when the request asks for a stream.
-        "model": model, "temperature": 0.2, "stream": True,
+        "model": model, "stream": True, "store": False,
         # The gateway bills reasoning and the JSON answer against the same limit.
-        "max_tokens": 16384 if recognition else 32768,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}},
+        "max_output_tokens": 16384 if recognition else 32768,
+        "reasoning": {"effort": config_store._vision_reasoning_effort()},
+        "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": prompt},
+            {"type": "input_image", "image_url": f"data:image/jpeg;base64,{encoded}"},
         ]}],
     }
     def request_completion(active_prompt: str) -> dict:
-        body["messages"][0]["content"][0]["text"] = active_prompt
+        body["input"][0]["content"][0]["text"] = active_prompt
         result = None
         for attempt in range(2):
             try:
-                result = provider._provider_request(base + "/chat/completions", api_key, action, body, timeout=180)
+                result = provider._provider_request(base + "/responses", api_key, action, body, timeout=180)
                 break
             except BusinessError as exc:
                 transient = fetch.is_transient_error(exc.__cause__ or exc)
@@ -154,9 +155,9 @@ reason 用中文说明判定依据。相关时必须点出一个明确的主知�
                     time.sleep(1)
         if result is None:
             raise BusinessError(502, f"{action}失败：模型返回的事件流没有可用内容")
-        reported = result.get("usage")
+        reported = provider.normalized_usage(result.get("usage"))
         for field in ("prompt_tokens", "completion_tokens"):
-            value = reported.get(field) if isinstance(reported, dict) else None
+            value = reported.get(field)
             usage[field] = value if type(value) is int and 0 <= value <= 2**31 else 0
         return result
 
@@ -165,8 +166,8 @@ reason 用中文说明判定依据。相关时必须点出一个明确的主知�
     for index in range(1 if recognition else 2):
         result = request_completion(active_prompt)
         try:
-            content = result["choices"][0]["message"]["content"]
-            if not isinstance(content, str):
+            content = provider.response_answer(result)
+            if not content:
                 raise ValueError
             parsed = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.I))
             if not isinstance(parsed, dict):

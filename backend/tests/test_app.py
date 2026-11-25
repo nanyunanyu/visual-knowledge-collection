@@ -202,11 +202,12 @@ def test_provider_test_uses_typed_models_without_a_model_catalog(monkeypatch):
         assert request.get_header("Authorization") == "Bearer draft-key"
         body = json.loads(request.data)
         calls.append((request.full_url, body["model"]))
-        if request.full_url.endswith("/responses"):
-            return io.BytesIO(b'{"status":"completed","output":[{"type":"message"}]}')
-        assert body["stream"] is True
-        assert body["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
-        return io.BytesIO(b'data: {"choices":[{"delta":{"content":"white"}}]}\ndata: [DONE]\n')
+        assert request.full_url.endswith("/responses")
+        if body["model"] == "vision-model":
+            content = body["input"][0]["content"]
+            assert content[1]["type"] == "input_image" and content[1]["image_url"].startswith("data:image/png;base64,")
+            assert body["reasoning"] == {"effort": "high"}
+        return io.BytesIO(b'{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"white"}]}]}')
 
     monkeypatch.setattr(backend.infrastructure.provider, "urlopen", probe)
     monkeypatch.setattr("shutil.which", lambda _: None)
@@ -216,7 +217,7 @@ def test_provider_test_uses_typed_models_without_a_model_catalog(monkeypatch):
     assert agent.status_code == vision.status_code == 200, (agent.text, vision.text)
     assert calls == [("https://draft.example/custom/responses", "planner"),
                      ("https://draft.example/custom/responses", "worker"),
-                     ("https://draft.example/custom/chat/completions", "vision-model")]
+                     ("https://draft.example/custom/responses", "vision-model")]
 
 
 def test_provider_credentials_not_reused_for_changed_url_or_pending_clear(monkeypatch):
@@ -655,9 +656,14 @@ def collector_vision(monkeypatch):
     monkeypatch.setattr(backend.vision.service, "_process_vision", lambda *args, **kwargs: None)
 
 
+def _responses_result(output, prompt_tokens=1, completion_tokens=1):
+    text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+    return {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+            "usage": {"input_tokens": prompt_tokens, "output_tokens": completion_tokens}}
+
+
 def _vision_response(output, prompt_tokens=10, completion_tokens=2):
-    return io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(output)}}],
-                                  "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}}).encode())
+    return io.BytesIO(json.dumps(_responses_result(output, prompt_tokens, completion_tokens)).encode())
 
 
 @pytest.fixture
@@ -697,8 +703,8 @@ def test_vision_gates_generation_and_preserves_local_check(isolated_collector_db
     def respond(request, **kwargs):
         import base64
         payload = json.loads(request.data)
-        content = payload["messages"][0]["content"]
-        image = base64.b64decode(content[1]["image_url"]["url"].split(",", 1)[1])
+        content = payload["input"][0]["content"]
+        image = base64.b64decode(content[1]["image_url"].split(",", 1)[1])
         with Image.open(io.BytesIO(image)) as preview:
             calls.append((payload, max(preview.size)))
         return _vision_response({**VISION_RELATED, "relevance": relevance} if len(calls) == 1 else VISION_ANNOTATION)
@@ -711,7 +717,7 @@ def test_vision_gates_generation_and_preserves_local_check(isolated_collector_db
     assert record["quality"] == "pass" and record["status"] == "pending"
     assert not vision["can_retry"] and vision["failures"] == []
     assert vision["job"]["processed"] == vision["job"]["total"] == 1
-    assert calls[0][1] == 1024 and calls[0][0]["max_tokens"] == 16384
+    assert calls[0][1] == 1024 and calls[0][0]["max_output_tokens"] == 16384 and calls[0][0]["reasoning"] == {"effort": "high"}
     if relevance == "related":
         assert len(calls) == 2 and calls[1][1] == 1600
         assert vision["counts"] == {"generated": 1}
@@ -764,7 +770,7 @@ def test_vision_preserves_human_changes_during_generation(isolated_collector_db,
     _collected_vision_record()
 
     def respond(request, **kwargs):
-        if json.loads(request.data).get("max_tokens") == 16384:
+        if json.loads(request.data).get("max_output_tokens") == 16384:
             return _vision_response(VISION_RELATED)
         if operation == "edit":
             manual = {key: value for key, value in row().items() if key not in ("id", "file")}
@@ -1375,10 +1381,9 @@ def test_short_explanation_is_rewritten_until_it_reaches_150_characters(isolated
     short = {**VISION_ANNOTATION, "explanation": "红色椭圆结构是细胞核，蓝绿色纤维是细胞骨架。"}
 
     def capture(_url, _key, _action, body, *, timeout):
-        seen.append(body["messages"][0]["content"][0]["text"])
+        seen.append(body["input"][0]["content"][0]["text"])
         output = short if len(seen) == 1 else VISION_ANNOTATION
-        return {"choices": [{"message": {"content": json.dumps(output, ensure_ascii=False)}}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        return _responses_result(output)
 
     monkeypatch.setattr(backend.vision.service, "model_settings", lambda: ("https://vision.example/v1", "k", "m"))
     monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", capture)
@@ -1615,15 +1620,17 @@ def test_vision_request_uses_gateway_stream(isolated_collector_db, monkeypatch):
     seen = {}
 
     def capture(_url, _key, _action, body, *, timeout):
+        seen["url"] = _url
         seen["body"] = body
-        return {"choices": [{"message": {"content": json.dumps(VISION_RELATED)}}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        return _responses_result(VISION_RELATED)
 
     monkeypatch.setattr(backend.vision.service, "model_settings", lambda: ("https://vision.example/v1", "k", "m"))
     monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", capture)
     result = backend.vision.service._screen_image(_png_bytes(), {"subject": "数学"}, backend.vision.service.model_settings(), stage="recognition_sample")
-    assert seen["body"]["stream"] is True and "response_format" not in seen["body"]
-    prompt = seen["body"]["messages"][0]["content"][0]["text"]
+    assert seen["url"].endswith("/responses")
+    assert seen["body"]["stream"] is True and seen["body"]["max_output_tokens"] == 16384
+    assert seen["body"]["reasoning"] == {"effort": "high"} and "messages" not in seen["body"]
+    prompt = seen["body"]["input"][0]["content"][0]["text"]
     assert "一个明确的主知识点" in prompt
     assert "同一大类" in prompt and "临床照片" in prompt and "乐谱" in prompt
     assert result["relevance"] == "related"
@@ -1634,15 +1641,14 @@ def test_generation_prompt_asks_for_one_grounded_knowledge_point(isolated_collec
 
     def capture(_url, _key, _action, body, *, timeout):
         seen["body"] = body
-        return {"choices": [{"message": {"content": json.dumps(VISION_ANNOTATION, ensure_ascii=False)}}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        return _responses_result(VISION_ANNOTATION)
 
     monkeypatch.setattr(backend.vision.service, "model_settings", lambda: ("https://vision.example/v1", "k", "m"))
     monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", capture)
     result = backend.vision.service._vision_call(
         {"stored_file": "", "subject": "数学", "image_type": "统计图", "target_context": "{}"},
         "generation", backend.vision.service.model_settings(), {}, image_bytes=_png_bytes())
-    prompt = seen["body"]["messages"][0]["content"][0]["text"]
+    prompt = seen["body"]["input"][0]["content"][0]["text"]
     assert "一个明确的主知识点" in prompt
     assert "结构、符号、数值、单位、标记或位置关系" in prompt
     assert "不要写与画面无关的通用教学话术" in prompt
@@ -1795,11 +1801,10 @@ def test_vision_retries_an_empty_event_stream_once(isolated_collector_db, monkey
 
     def provider(_url, _key, _action, body, *, timeout):
         calls["n"] += 1
-        assert body["max_tokens"] == 16384 and body["stream"] is True
+        assert _url.endswith("/responses") and body["max_output_tokens"] == 16384 and body["stream"] is True
         if calls["n"] == 1:
             raise HTTPException(502, "视觉识别失败：模型返回的事件流没有可用内容")
-        return {"choices": [{"message": {"content": json.dumps(VISION_RELATED)}}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        return _responses_result(VISION_RELATED)
 
     monkeypatch.setattr(backend.vision.service, "model_settings", lambda: ("https://vision.example/v1", "k", "m"))
     monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", provider)
@@ -2138,8 +2143,7 @@ def test_same_major_subject_stays_related_and_another_major_does_not(isolated_co
         def capture(_url, _key, _action, body, *, timeout):
             payload = {"relevance": "related", "reason": "图中脑沟与脑回分区可对应皮层功能定位。",
                        "subject": subject, "image_type": "解剖图"}
-            return {"choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+            return _responses_result(payload)
         return capture
 
     def recognize(subject):
@@ -2161,8 +2165,7 @@ def test_missing_evidence_phrases_still_keep_a_long_enough_explanation(isolated_
     bad = {**VISION_ANNOTATION, "evidence_anchors": ["并不存在的短语", "另一个没有的短语"]}
 
     def capture(_url, _key, _action, body, *, timeout):
-        return {"choices": [{"message": {"content": json.dumps(bad, ensure_ascii=False)}}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        return _responses_result(bad)
 
     monkeypatch.setattr(backend.vision.service, "model_settings", lambda: ("https://vision.example/v1", "k", "m"))
     monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", capture)
@@ -2382,6 +2385,30 @@ def test_agent_reasoning_effort_is_persisted_and_passed_to_cli(isolated_collecto
     assert client.get("/api/v1/settings/discovery").json()["search_verified"]
     assert client.post("/api/v1/settings/agent", json={**settings, "reasoning_effort": "medium"}).is_success
     assert not client.get("/api/v1/settings/discovery").json()["search_verified"]
+
+
+def test_vision_reasoning_effort_is_persisted_and_sent_on_responses(isolated_collector_db, monkeypatch):
+    settings = {"base_url": "https://vision.example/v1", "model": "vision-test"}
+    assert client.get("/api/v1/settings").json()["vision"]["reasoning_effort"] == "high"
+    assert client.post("/api/v1/settings/vision", json={**settings, "reasoning_effort": "invalid"}).status_code == 422
+    saved = client.post("/api/v1/settings/vision", json={**settings, "api_key": "vision-key", "reasoning_effort": "xhigh"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["reasoning_effort"] == "xhigh"
+    assert client.post("/api/v1/settings/vision", json=settings).json()["reasoning_effort"] == "xhigh"
+    bodies = []
+
+    def respond(url, _key, action, body, *, timeout=None):
+        bodies.append((url, action, body))
+        return _responses_result(VISION_RELATED)
+
+    monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", respond)
+    result = backend.vision.service._screen_image(_png_bytes(), {"subject": "数学"}, backend.vision.service.model_settings(), stage="recognition_sample")
+    assert result["relevance"] == "related"
+    assert bodies[0][0].endswith("/responses") and bodies[0][2]["reasoning"] == {"effort": "xhigh"}
+    assert bodies[0][2]["input"][0]["content"][1]["type"] == "input_image"
+    checked = client.post("/api/v1/settings/vision/test", json={**settings, "api_key": "vision-key", "reasoning_effort": "low"})
+    assert checked.status_code == 200, checked.text
+    assert bodies[1][1] == "视觉模型连接检查" and bodies[1][2]["reasoning"] == {"effort": "low"}
 
 
 def test_adjacent_records_follow_review_list_order(isolated_collector_db):

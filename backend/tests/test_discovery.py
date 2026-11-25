@@ -424,7 +424,9 @@ def test_failed_source_retries_inside_the_same_batch(gallery, monkeypatch):
     with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
         job = db.execute("SELECT retry_only,state FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()
-        assert (job["retry_only"], job["state"]) == (1, "queued")
+        assert job["retry_only"] == 0 and job["state"] != "queued"
+    queued = repository.list_jobs(limit=10, offset=0, batch_id=batch_id, status="queued")["items"]
+    assert [item["kind"] for item in queued] == ["gallery_source"]
     run_queued()
     task = _detail(batch_id)["sources"][0]
     assert task["status"] == "succeeded", task
@@ -432,6 +434,41 @@ def test_failed_source_retries_inside_the_same_batch(gallery, monkeypatch):
     with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
         assert db.execute("SELECT retry_only FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()[0] == 0
+
+
+def test_retry_queues_every_failed_source_while_the_batch_is_running(gallery, monkeypatch):
+    add_page, _, _, _, _, _ = gallery
+    add_page(COLLECTION, [1])
+    monkeypatch.setattr(backend.vision.service, "_vision_call", lambda *_args, **_kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
+    from app.jobs import repository, service
+
+    batch_id = _start_discovery(monkeypatch, [COLLECTION])
+    service.execute(repository.list_jobs(limit=5, offset=0, batch_id=batch_id, status="queued")["items"][0]["id"], heartbeat=False)
+    source_id = _detail(batch_id)["sources"][0]["source_id"]
+    other_id = "second-failed-source"
+    now = backend.db.now()
+    with backend.db.connect() as db:
+        origin = db.execute("SELECT origin_url,subject,topic FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()
+        db.execute("INSERT INTO sources(id,name,url,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   (other_id, "Second gallery", "https://gallery.example/second", now, now))
+        db.execute("""INSERT INTO gallery_sources(source_id,canonical_url,origin_url,subject,state,topic)
+            VALUES(?,?,?,?,'failed',?)""",
+                   (other_id, "https://gallery.example/second", origin["origin_url"], origin["subject"], origin["topic"]))
+        db.execute("INSERT INTO batch_sources(id,batch_id,source_id,status,updated_at) VALUES(?,?,?,?,?)",
+                   ("bs-second-failed", batch_id, other_id, "failed", now))
+        db.execute("UPDATE batch_sources SET status='failed' WHERE batch_id=? AND source_id=?", (batch_id, source_id))
+        db.execute("UPDATE gallery_jobs SET state='running' WHERE batch_id=?", (batch_id,))
+        db.commit()
+
+    response = client.post(f"/api/batches/{batch_id}/sources/retry", json={"all": True})
+    assert response.status_code == 200, response.text
+    assert response.json()["queued"] == 2
+    assert set(response.json()["source_ids"]) == {source_id, other_id}
+    with backend.db.connect() as db:
+        job = db.execute("SELECT state,retry_only FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()
+        assert job["state"] == "running" and job["retry_only"] == 0
+    queued = repository.list_jobs(limit=10, offset=0, batch_id=batch_id, kind="gallery_source", status="queued")["items"]
+    assert {item["source_id"] for item in queued} == {source_id, other_id}
 
 
 def test_agent_explores_a_gallery_link_when_static_html_has_no_image(gallery, monkeypatch):
@@ -894,7 +931,9 @@ def test_gallery_checkpoint_and_resume_do_not_rescan_finished_pages(gallery, mon
     requests.clear()
     retry = client.post(f"/api/v1/batches/{batch_id}/sources/{source_id}/retry")
     assert retry.status_code == 202, retry.text
-    run_queued_discovery(batch_id)
+    queued = repository.list_jobs(limit=2, offset=0, batch_id=batch_id, kind="gallery_source", status="queued")["items"]
+    assert len(queued) == 1
+    service.execute(queued[0]["id"], heartbeat=False)
     result = _detail(batch_id)
     assert result["status"] == "completed"
     assert result["collected_images"] == 5

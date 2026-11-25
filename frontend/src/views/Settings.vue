@@ -7,7 +7,7 @@ type Model = { id: string };
 type Action = "models" | "test" | "save";
 const state=ref<Data|null>(null),error=ref(""),loading=ref(false);
 const agent=ref({base_url:"https://api.openai.com/v1",api_key:"",clear_api_key:false,main_agent_model:"",sub_agent_model:"",reasoning_effort:"high"});
-const vision=ref({base_url:"https://api.openai.com/v1",api_key:"",clear_api_key:false,model:""});
+const vision=ref({base_url:"https://api.openai.com/v1",api_key:"",clear_api_key:false,model:"",reasoning_effort:"high"});
 const models = ref<Record<Kind, Model[]>>({agent: [], vision: []});
 const connectionErrors = ref<Record<Kind, string>>({agent: "", vision: ""});
 const fetched = ref<Record<Kind, boolean>>({agent: false, vision: false});
@@ -99,8 +99,8 @@ async function configure(kind: Kind, action: Action) {
     ElMessage.error("请填写子 Agent 模型 ID");
     return;
   }
-  const savePayload = kind === "agent" ? {main_agent_model: model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort} : {model};
-  const testPayload = kind === "agent" ? {model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort} : {model};
+  const savePayload = kind === "agent" ? {main_agent_model: model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort} : {model, reasoning_effort: vision.value.reasoning_effort};
+  const testPayload = kind === "agent" ? {model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort} : {model, reasoning_effort: vision.value.reasoning_effort};
   const fields = action === "save" ? savePayload : action === "test" ? testPayload : {};
   const suffix = action === "save" ? "" : `/${action}`;
   pending.value[kind] = action;
@@ -177,6 +177,7 @@ onMounted(load);
       <el-form-item label="Base URL"><el-input v-model="vision.base_url" placeholder="https://api.openai.com/v1"/></el-form-item>
       <el-form-item label="API Key"><el-input v-model="vision.api_key" :disabled="vision.clear_api_key" type="password" show-password autocomplete="new-password" :placeholder="state?.vision?.api_key_configured?'留空保留现有密钥':'输入视觉模型 API Key'"/><div class="field-help">图片内容将发送至此服务进行审核和标注。</div><el-checkbox v-if="state?.vision?.api_key_configured" v-model="vision.clear_api_key" @change="vision.api_key = ''">清除已保存的密钥</el-checkbox></el-form-item>
       <el-form-item label="视觉模型"><div class="model-picker"><el-autocomplete v-model="vision.model" :fetch-suggestions="visionSuggestions" value-key="id" placeholder="输入或选择支持图片输入的模型 ID"/><el-button :loading="pending.vision==='models'" :disabled="vision.clear_api_key" @click="configure('vision', 'models')">获取模型</el-button></div></el-form-item>
+      <el-form-item label="视觉思考强度"><el-select v-model="vision.reasoning_effort" style="width:100%"><el-option label="Minimal · 最低" value="minimal"/><el-option label="Low · 较低" value="low"/><el-option label="Medium · 中等" value="medium"/><el-option label="High · 较高（默认）" value="high"/><el-option label="XHigh · 最高" value="xhigh"/></el-select><div class="field-help">用于图片审核和知识点生成。部分网关或模型只支持部分档位。</div></el-form-item>
       <p class="field-help">获取模型失败时仍可手动输入模型 ID。检查连接会发送一张生成的测试图片。检查连接会实际调用模型，可能计费。</p>
       <p v-if="fetched.vision" class="field-help">{{ models.vision.length ? `已获取 ${models.vision.length} 个可选模型` : '接口未返回可用模型，请手动输入模型 ID' }}</p>
       <el-alert v-if="connectionErrors.vision" :title="connectionErrors.vision" type="error" :closable="false" show-icon class="connection-error" />

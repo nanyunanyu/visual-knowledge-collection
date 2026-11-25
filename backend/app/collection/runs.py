@@ -86,46 +86,53 @@ def pause_source(source_id: str, payload: PauseInput):
     return {"paused": payload.paused}
 
 
-def retry_batch_source(batch_id: str, source_id: str) -> dict | None:
-    """Queue one failed gallery source again inside its current batch."""
-    with storage.connect() as db:
-        db.lock(f"batch:{batch_id}", f"source:{source_id}", "vision-review")
-        row = db.execute("""SELECT bs.status,g.state,g.adapter_version,g.cursor,j.kind,j.state AS job_state,j.retry_only
-            FROM gallery_jobs j JOIN batches b ON b.id=j.batch_id
-            JOIN batch_sources bs ON bs.batch_id=b.id JOIN gallery_sources g ON g.source_id=bs.source_id
-            WHERE b.id=? AND bs.source_id=?""", (batch_id, source_id)).fetchone()
-        if not row:
-            return None
+def _can_collect(row) -> bool:
+    return bool(row["adapter_version"]) and (
+        _resumable_cursor(row["cursor"]) or row["state"] in {"ready", "validated"})
+
+
+def queue_gallery_sources(db: storage.Transaction, batch_id: str, source_ids: list[str]) -> bool:
+    """Queue one worker per failed gallery source. Leave the parent gallery job unchanged."""
+    job = db.execute("SELECT kind FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()
+    if job is None:
+        return False
+    rows = []
+    for source_id in source_ids:
+        row = db.execute("""SELECT bs.status,g.state,g.adapter_version,g.cursor
+            FROM batch_sources bs JOIN gallery_sources g ON g.source_id=bs.source_id
+            WHERE bs.batch_id=? AND bs.source_id=?""", (batch_id, source_id)).fetchone()
+        if row is None:
+            if db.execute("SELECT 1 FROM batch_sources WHERE batch_id=? AND source_id=?", (batch_id, source_id)).fetchone():
+                raise BusinessError(409, "该来源不能在此批次重试")
+            raise BusinessError(404, "未找到该批次来源")
+        rows.append((source_id, row))
+    needs_validation = False
+    for source_id, row in rows:
         if row["status"] not in {"failed", "partial"}:
             raise BusinessError(409, "只有失败或待继续的来源任务可以重试")
-        if row["job_state"] == "running":
-            raise BusinessError(409, "该批次正在采集，请等这一轮结束后再重试该来源")
-        if db.execute("SELECT 1 FROM batch_vision_jobs WHERE batch_id=? AND status='running'", (batch_id,)).fetchone():
-            raise BusinessError(409, "请等待批次 AI 补跑结束后再重试来源")
         if db.execute("""SELECT 1 FROM batch_sources WHERE source_id=? AND batch_id!=? AND status IN ('queued','running')""",
                       (source_id, batch_id)).fetchone():
             raise BusinessError(409, "该图库已有采集任务")
-        collecting = bool(row["adapter_version"]) and (
-            _resumable_cursor(row["cursor"]) or row["state"] in {"ready", "validated"})
+        if row["state"] == "failed" and not _can_collect(row) and job["kind"] == "discovery":
+            needs_validation = True
+    if needs_validation:
+        search._require_validation_models()
+    for source_id, row in rows:
+        collecting = _can_collect(row)
         if row["state"] == "failed":
             if collecting:
                 db.execute("UPDATE gallery_sources SET state='ready',detail='' WHERE source_id=?", (source_id,))
             else:
                 db.execute("UPDATE gallery_sources SET state='testing',detail='',validation_json='[]' WHERE source_id=?", (source_id,))
-                if row["kind"] == "discovery":
-                    search._require_validation_models()
         db.execute("""UPDATE gallery_candidates SET state=?,detail=''
             WHERE batch_id=? AND source_id=? AND state!='duplicate'""",
                    ("collecting" if collecting else "testing", batch_id, source_id))
         db.execute("""UPDATE batch_sources SET status='queued',stage='queued',error='',progress=0,attempts=attempts+1,updated_at=?
             WHERE batch_id=? AND source_id=?""", (storage.now(), batch_id, source_id))
-        retry_only = 1 if row["kind"] == "discovery" and not (row["job_state"] == "queued" and not row["retry_only"]) else row["retry_only"]
-        db.execute("UPDATE gallery_jobs SET state='queued',retry_only=? WHERE batch_id=?", (retry_only, batch_id))
-        db.execute("UPDATE batches SET status='queued' WHERE id=?", (batch_id,))
-        if row["job_state"] != "queued":
-            queue_existing(db, batch_id)
-    config_store._event(batch_id, source_id, "retry", "queued", "在本批次重新排队", source_status="queued")
-    return {"ok": True, "status": "queued"}
+        workers.submit(db, "gallery_source", scope=f"gallery:{batch_id}:{source_id}", batch_id=batch_id,
+                       source_id=source_id, payload={"gallery_kind": job["kind"]})
+    db.execute("UPDATE batches SET status='running' WHERE id=? AND status!='cancelled'", (batch_id,))
+    return True
 
 _USER_CANCELLED_CANDIDATE = "用户取消来源任务"
 _GALLERY_CANCELLED = {"验证已取消，可重新验证", "已取消验证", "来源任务中断"}
@@ -244,10 +251,40 @@ def _take_job(batch_id=None) -> storage.Row | None:
     return job
 
 
+def _parallel_source_ids(db: storage.Transaction, batch_id: str) -> set[str]:
+    """Sources that have their own queued or running retry, separate from the parent gallery job."""
+    return {row[0] for row in db.execute("""SELECT source_id FROM jobs
+        WHERE batch_id=? AND kind='gallery_source' AND status IN ('queued','running') AND source_id IS NOT NULL""",
+        (batch_id,))}
+
+
+def refresh_batch_status(db: storage.Transaction, batch_id: str) -> None:
+    """Set the batch status from its sources once no parent job or source retry is still active."""
+    state = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
+    if not state or state[0] == "cancelled":
+        return
+    pending = db.execute("SELECT 1 FROM batch_sources WHERE batch_id=? AND status IN ('queued','running')", (batch_id,)).fetchone()
+    parent = db.execute("SELECT kind,state FROM gallery_jobs WHERE batch_id=?", (batch_id,)).fetchone()
+    if pending or (parent and parent["state"] in {"queued", "running"}):
+        db.execute("UPDATE batches SET status='running' WHERE id=? AND status!='cancelled'", (batch_id,))
+        return
+    failed = db.execute("SELECT 1 FROM batch_sources WHERE batch_id=? AND status='failed'", (batch_id,)).fetchone()
+    partial = db.execute("SELECT 1 FROM batch_sources WHERE batch_id=? AND status='partial'", (batch_id,)).fetchone()
+    collected = db.execute("SELECT 1 FROM batch_sources WHERE batch_id=? AND collected_count>0", (batch_id,)).fetchone()
+    nothing_new = parent is not None and parent["kind"] in {"incremental", "revalidate"} and not collected
+    statuses = {row[0] for row in db.execute("SELECT DISTINCT status FROM batch_sources WHERE batch_id=?", (batch_id,))}
+    status = ("completed_with_errors" if failed else "partial" if partial
+              else "no_images" if nothing_new or statuses == {"no_images"} else "completed")
+    db.execute("UPDATE batches SET status=? WHERE id=? AND status!='cancelled'", (status, batch_id))
+
+
 def _finish_job(batch_id: str, error: str, *, cancelled: bool = False) -> None:
     with storage.connect() as db:
         db.lock(f"batch:{batch_id}")
-        active = db.execute("SELECT source_id FROM batch_sources WHERE batch_id=? AND status IN ('queued','running')", (batch_id,)).fetchall()
+        parallel = _parallel_source_ids(db, batch_id)
+        active = [row for row in db.execute(
+            "SELECT source_id FROM batch_sources WHERE batch_id=? AND status IN ('queued','running')", (batch_id,)
+        ).fetchall() if row[0] not in parallel]
         state = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()[0]
         cancelled = cancelled or state == "cancelled"
         failed = error or active or db.execute("SELECT 1 FROM batch_sources WHERE batch_id=? AND status='failed'", (batch_id,)).fetchone()
@@ -265,7 +302,10 @@ def _finish_job(batch_id: str, error: str, *, cancelled: bool = False) -> None:
                        (task_status, task_status, error, storage.now(), batch_id, row[0]))
         db.execute("UPDATE gallery_jobs SET state=?,detail=COALESCE(NULLIF(?,''),detail) WHERE batch_id=?",
                    ("failed" if failed and not cancelled else status, error, batch_id))
-        db.execute("UPDATE batches SET status=? WHERE id=?", (status, batch_id))
+        if parallel and not cancelled:
+            db.execute("UPDATE batches SET status='running' WHERE id=? AND status!='cancelled'", (batch_id,))
+        else:
+            db.execute("UPDATE batches SET status=? WHERE id=?", (status, batch_id))
 
 
 def work_once(stop: Event, *, when: datetime | None = None, batch_id=None) -> bool:
@@ -308,10 +348,25 @@ def _handle_gallery(job):
     return _job_terminal(state)
 
 
+def _handle_gallery_source(job):
+    kind = (job.get("payload") or {}).get("gallery_kind") or "discovery"
+    try:
+        gallery._run_source(job["batch_id"], job["source_id"], kind, Event())
+    except gallery.Interrupted:
+        pass
+    with storage.connect() as db:
+        db.lock(f"batch:{job['batch_id']}")
+        refresh_batch_status(db, job["batch_id"])
+        state = db.execute("SELECT status,error FROM batch_sources WHERE batch_id=? AND source_id=?",
+                           (job["batch_id"], job["source_id"])).fetchone()
+    return _job_terminal(state)
+
+
 def register_jobs():
     from ..jobs.service import register
 
     register("gallery", _handle_gallery)
+    register("gallery_source", _handle_gallery_source)
 
 
 def run_worker(stop: Event) -> None:

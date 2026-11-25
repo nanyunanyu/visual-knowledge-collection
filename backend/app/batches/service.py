@@ -127,7 +127,7 @@ def cancel_batch(batch_id: str):
         if not row: raise BusinessError(404,"未找到该批次")
         db.execute("UPDATE batches SET status='cancelled' WHERE id=?",(batch_id,))
         db.execute("UPDATE batch_sources SET status='cancelled',stage='cancelled',updated_at=? WHERE batch_id=? AND status='queued'",(storage.now(),batch_id))
-        jobs.set_batch_cancelled(db, batch_id, ('manual_dispatch', 'manual_source', 'gallery_discovery', 'gallery_incremental', 'gallery_revalidate', 'vision_auto'))
+        jobs.set_batch_cancelled(db, batch_id, ('manual_dispatch', 'manual_source', 'gallery_discovery', 'gallery_incremental', 'gallery_revalidate', 'gallery_source', 'vision_auto'))
     runs.cancel_job(batch_id)
     config_store._event(batch_id,None,"cancel","cancelled","用户取消批次；当前来源请求结束后停止后续调度")
     return {"ok":True,"status":"cancelled"}
@@ -204,7 +204,9 @@ def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset:
                      and not (job and job["status"] == "running") and not review_running
                      and not (counts.get("recognition_running") or counts.get("generation_running")))
         collected_images = db.execute("SELECT COALESCE(SUM(collected_count),0) FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0]
+        retryable_count = db.execute("SELECT COUNT(*) FROM batch_sources WHERE batch_id=? AND status IN ('failed','partial')", (batch_id,)).fetchone()[0]
     return {"status": batch["status"], "target_images": batch["target_images"], "collected_images": collected_images,
+            "retryable_count": retryable_count,
             "discovery": discovery_detail, "sources": [storage.row_dict(row) for row in rows],
             "source_total": source_total, "events": [storage.row_dict(row) for row in events],
             "vision": {"counts": counts, "failures": [storage.row_dict(row) for row in failures], "job": storage.row_dict(job) if job else None,
@@ -212,25 +214,59 @@ def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset:
                        "can_recheck": available and recheck_count > 0,
                        "can_retry": available and any(counts.get(state) for state in constants.VISION_RETRYABLE_STATES)}}
 
-def retry_source(batch_id: str,source_id: str):
-    gallery_retry = runs.retry_batch_source(batch_id, source_id)
-    if gallery_retry is not None:
-        return gallery_retry
+class SourceRetryInput(BaseModel):
+    source_ids: list[str] = Field(default_factory=list, max_length=1000)
+    all: bool = False
+
+
+def _queue_manual_sources(db, batch_id: str, source_ids: list[str]) -> None:
+    for source_id in source_ids:
+        row = db.execute("SELECT status FROM batch_sources WHERE batch_id=? AND source_id=?", (batch_id, source_id)).fetchone()
+        if not row:
+            raise BusinessError(404, "未找到该批次来源")
+        if row["status"] not in {"failed", "partial"}:
+            raise BusinessError(409, "只有失败或待继续的来源任务可以重试")
+        if not db.execute("SELECT 1 FROM sources WHERE id=? AND deleted_at=''", (source_id,)).fetchone():
+            raise BusinessError(409, "该来源已从目录删除，无法重试")
+        runs.check_manual_source(db, source_id)
+        db.execute("""UPDATE batch_sources SET status='queued',stage='queued',error='',attempts=attempts+1,updated_at=?
+            WHERE batch_id=? AND source_id=?""", (storage.now(), batch_id, source_id))
+        workers.submit(db, "manual_source", scope=f"collect:{batch_id}:{source_id}", batch_id=batch_id, source_id=source_id)
+    db.execute("UPDATE batches SET status='running' WHERE id=? AND status!='cancelled'", (batch_id,))
+
+
+def retry_sources(batch_id: str, payload: SourceRetryInput):
+    """Queue every selected failed or partial source. Each source gets its own collection job."""
+    if payload.all == bool(payload.source_ids):
+        raise BusinessError(422, "请选择要重试的来源，或重试全部失败与待继续来源")
+    requested = list(dict.fromkeys(payload.source_ids))
     with storage.connect() as db:
         db.lock(f"batch:{batch_id}", "vision-review")
+        if not db.execute("SELECT 1 FROM batches WHERE id=?", (batch_id,)).fetchone():
+            raise BusinessError(404, "未找到该批次")
         if db.execute("SELECT 1 FROM batch_vision_jobs WHERE batch_id=? AND status='running'", (batch_id,)).fetchone():
             raise BusinessError(409, "请等待批次 AI 补跑结束后再重试来源")
         if db.execute("SELECT 1 FROM review_vision_queue WHERE batch_id=? LIMIT 1", (batch_id,)).fetchone():
             raise BusinessError(409, "请等待图文审核批量 AI 处理结束后再重试来源")
-        row=db.execute("SELECT status FROM batch_sources WHERE batch_id=? AND source_id=?",(batch_id,source_id)).fetchone()
-        if not row: raise BusinessError(404,"未找到该批次来源")
-        if row["status"] not in {"failed", "partial"}: raise BusinessError(409,"只有失败或待继续的来源任务可以重试")
-        if not db.execute("SELECT 1 FROM sources WHERE id=? AND deleted_at=''", (source_id,)).fetchone():
-            raise BusinessError(409,"该来源已从目录删除，无法重试")
-        runs.check_manual_source(db, source_id)
-        db.execute("UPDATE batch_sources SET status='queued',stage='queued',error='',attempts=attempts+1,updated_at=? WHERE batch_id=? AND source_id=?",(storage.now(),batch_id,source_id)); db.execute("UPDATE batches SET status='running' WHERE id=?",(batch_id,))
-        workers.submit(db, "manual_source", scope=f"collect:{batch_id}:{source_id}", batch_id=batch_id, source_id=source_id)
-    return {"ok":True,"status":"queued"}
+        if payload.all:
+            requested = [row[0] for row in db.execute(
+                "SELECT source_id FROM batch_sources WHERE batch_id=? AND status IN ('failed','partial') ORDER BY source_id",
+                (batch_id,))]
+            if not requested:
+                raise BusinessError(409, "没有可重试的来源任务")
+        db.lock(*(f"source:{source_id}" for source_id in requested))
+        gallery = runs.queue_gallery_sources(db, batch_id, requested)
+        if not gallery:
+            _queue_manual_sources(db, batch_id, requested)
+    if gallery:
+        for source_id in requested:
+            config_store._event(batch_id, source_id, "retry", "queued", "在本批次重新排队", source_status="queued")
+    return {"ok": True, "status": "queued", "queued": len(requested), "source_ids": requested}
+
+
+def retry_source(batch_id: str, source_id: str):
+    retry_sources(batch_id, SourceRetryInput(source_ids=[source_id]))
+    return {"ok": True, "status": "queued"}
 
 def _job_terminal(state):
     if not state or state[0] == "cancelled":

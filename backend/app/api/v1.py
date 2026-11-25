@@ -46,6 +46,11 @@ def resume_batch(batch_id: str, payload: batches.ResumeInput | None = None):
     return _queued(batches.resume_batch, batch_id, payload)
 
 
+@router.post("/batches/{batch_id}/sources/retry", status_code=202)
+def retry_sources(batch_id: str, payload: batches.SourceRetryInput):
+    return _queued(batches.retry_sources, batch_id, payload)
+
+
 @router.post("/batches/{batch_id}/sources/{source_id}/retry", status_code=202)
 def retry_source(batch_id: str, source_id: str):
     return _queued(batches.retry_source, batch_id, source_id)
