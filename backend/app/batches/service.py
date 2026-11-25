@@ -205,9 +205,15 @@ def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset:
                      and not (counts.get("recognition_running") or counts.get("generation_running")))
         collected_images = db.execute("SELECT COALESCE(SUM(collected_count),0) FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0]
         retryable_count = db.execute("SELECT COUNT(*) FROM batch_sources WHERE batch_id=? AND status IN ('failed','partial')", (batch_id,)).fetchone()[0]
+    sources = []
+    for row in rows:
+        item = storage.row_dict(row)
+        count = item.get("collected_count") or 0
+        item["low_yield"] = item.get("status") == "succeeded" and 0 < count <= constants.LOW_YIELD_MAX
+        sources.append(item)
     return {"status": batch["status"], "target_images": batch["target_images"], "collected_images": collected_images,
             "retryable_count": retryable_count,
-            "discovery": discovery_detail, "sources": [storage.row_dict(row) for row in rows],
+            "discovery": discovery_detail, "sources": sources,
             "source_total": source_total, "events": [storage.row_dict(row) for row in events],
             "vision": {"counts": counts, "failures": [storage.row_dict(row) for row in failures], "job": storage.row_dict(job) if job else None,
                        "review_running": review_running, "legacy_recheck_count": recheck_count,

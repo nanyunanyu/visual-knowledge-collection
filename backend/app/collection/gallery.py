@@ -831,10 +831,13 @@ def _run_source(batch_id: str, source_id: str, kind: str, stop: Event) -> bool:
                         WHERE batch_id=? AND source_id=?""", (batch_id, source_id)).fetchone()
                     has_new_images = task["collected_count"] > 0
                     result = "partial" if task["status"] == "partial" else "succeeded" if has_new_images else "no_images"
+                    note = task["error"]
                     db.execute("""UPDATE gallery_candidates SET state=?,detail=CASE
-                        WHEN ?!='' THEN ? ELSE detail END
+                        WHEN detail!='' AND ?!='' AND detail!=? THEN detail || '。' || ?
+                        WHEN ?!='' THEN ?
+                        ELSE detail END
                         WHERE batch_id=? AND source_id=? AND state='collecting'""",
-                               (result, task["error"], task["error"], batch_id, source_id))
+                               (result, note, note, note, note, note, batch_id, source_id))
                 return bool(has_new_images)
             return collected
     except Interrupted:

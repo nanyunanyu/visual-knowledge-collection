@@ -1144,6 +1144,7 @@ def test_source_retry_collects_beyond_old_image_limits(monkeypatch, collector_vi
     assert response.status_code == 200, response.text
     task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
     assert task["status"] == "succeeded" and task["collected_count"] == count
+    assert "新增 75 张" in task["error"] and task["low_yield"] is False
     assert downloaded == [(f"{url}shot-{i}-full.png", 20 * 1024 * 1024) for i in range(count)]
     assert task["collected_bytes"] == initial_bytes + sum(len(target) for target, _ in downloaded)
 
@@ -1696,10 +1697,41 @@ def test_collection_stops_after_five_unrelated_and_keeps_an_accepted_image(isola
     backend.collection.manual._source_task(batch_id, source_id)
     task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
     assert task["status"] == "succeeded", task["error"]
-    assert task["collected_count"] == 1
+    assert task["collected_count"] == 1 and task["low_yield"] is True
+    assert "新增 1 张" in task["error"] and "相关性未通过" in task["error"]
     assert any(item.endswith("/extra.png") for item in downloaded)
     events = client.get(f"/api/batches/{batch_id}/sources").json()["events"]
     assert not any("连续 5 张" in event["detail"] for event in events)
+
+
+def test_low_yield_source_can_be_revalidated(isolated_collector_db, collector_vision, monkeypatch):
+    source_id = "low-yield-source"
+    url = "https://low-yield.example/page"
+    batch_id = _prepare_collect_source(source_id, url=url, acquisition="")
+    page = b'<img src="/kept.png">'
+
+    def fetch(target, hosts, limit=3_000_000, **kwargs):
+        if target == url:
+            return page, "text/html", target
+        return _png_bytes(), "image/png", target
+
+    monkeypatch.setattr(backend.infrastructure.fetch, "_bounded_fetch", fetch)
+    monkeypatch.setattr(backend.collection.manual.time, "sleep", lambda *_: None)
+    backend.collection.manual._source_task(batch_id, source_id)
+    task = client.get(f"/api/batches/{batch_id}/sources").json()["sources"][0]
+    assert task["low_yield"] is True and "新增 1 张" in task["error"]
+    monkeypatch.setenv("AGENT_API_KEY", "agent-test-key")
+    monkeypatch.setenv("AGENT_MAIN_MODEL", "main-test")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-test")
+    monkeypatch.setattr(backend.collection.search.shutil, "which", lambda _name: "codex")
+    with backend.db.connect() as db:
+        db.execute("UPDATE sources SET disciplines=? WHERE id=?", ("数学", source_id))
+    queued = client.post(f"/api/sources/{source_id}/run", json={"revalidate": True})
+    assert queued.status_code == 202, queued.text
+    with backend.db.connect() as db:
+        state = db.execute("SELECT state FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()[0]
+        kind = db.execute("SELECT kind FROM gallery_jobs WHERE batch_id=?", (queued.json()["id"],)).fetchone()[0]
+    assert state == "testing" and kind == "revalidate"
 
 
 def test_five_unrelated_images_fail_the_source_when_nothing_is_kept(isolated_collector_db, collector_vision, monkeypatch):

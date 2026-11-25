@@ -70,7 +70,7 @@ def gallery(isolated_collector_db, monkeypatch):
     return add_page, requests, annotation_calls, adapter_calls, pages, images
 
 
-def _start_discovery(monkeypatch, urls, *, target=1, target_images=0):
+def _start_discovery(monkeypatch, urls, *, target=1, target_images=0, prefer_ledger=False):
     candidates = [{"url": url, "origin_url": url, "name": f"集合 {i}"} for i, url in enumerate(urls)]
 
     def provider(url, key, action, body, *, timeout):
@@ -83,7 +83,8 @@ def _start_discovery(monkeypatch, urls, *, target=1, target_images=0):
     monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", provider)
     checked = client.post("/api/config/discovery/search-check")
     assert checked.status_code == 200, checked.text
-    response = client.post("/api/batches/discovery", json={"discipline": "数学", "target_sources": target, "target_images": target_images})
+    response = client.post("/api/batches/discovery", json={
+        "discipline": "数学", "target_sources": target, "target_images": target_images, "prefer_ledger": prefer_ledger})
     assert response.status_code == 202, response.text
     return response.json()["id"]
 
@@ -198,33 +199,155 @@ def test_rediscovery_retries_failed_first_collection_using_registered_source(gal
     add_page(COLLECTION, [1, 2, 3])
     add_page(ALIAS, [1, 2, 3], canonical=COLLECTION)
     found = ALIAS if use_new_alias else COLLECTION
-    next_batch = _start_discovery(monkeypatch, [found])
-    prompts = []
-    search = search_mod.search
-
-    def search_with_retry(prompt):
-        prompts.append(json.loads(prompt.split("\n")[-1]))
-        return search(prompt)
-
-    monkeypatch.setattr(search_mod, "search", search_with_retry)
+    next_batch = _start_discovery(monkeypatch, [found], prefer_ledger=True)
     assert runs.work_once(Event())
     result = _detail(next_batch)
     assert result["discovery"]["accepted_sources"] == 1
     candidate = result["discovery"]["candidates"][0]
     assert candidate["source_id"] == source_id and candidate["state"] == "succeeded"
-    assert "补做首采" in candidate["detail"]
-    assert COLLECTION not in prompts[0]["exclude"]
+    assert "优先从来源台账采集" in candidate["detail"]
     assert len(adapter_calls) == 0
     with backend.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM gallery_sources WHERE state!='alias'").fetchone()[0] == 1
         assert [tuple(row) for row in db.execute("SELECT source_id,COUNT(*) FROM provenance GROUP BY source_id")] == [(source_id, 3)]
 
-    monkeypatch.setattr(search_mod, "search", search)
     requests.clear()
     repeat_batch = _start_discovery(monkeypatch, [found, COLLECTION])
     assert runs.work_once(Event())
     assert all(row["state"] == "duplicate" for row in _detail(repeat_batch)["discovery"]["candidates"])
+    assert requests == ([ALIAS] if use_new_alias else [])
+
+
+def _insert_ledger_source(source_id, url, *, name, disciplines="数学", access_policy="auto", image_types="示意图"):
+    now = backend.db.now()
+    with backend.db.connect() as db:
+        db.execute("""INSERT INTO sources(id,name,url,category,disciplines,image_types,access_policy,created_at,updated_at)
+            VALUES(?,?,?,'科学',?,?,?,?,?)""",
+                   (source_id, name, url, disciplines, image_types, access_policy, now, now))
+
+
+def test_discovery_skips_registered_sources_unless_the_ledger_option_is_on(gallery, monkeypatch):
+    add_page, requests, _, _, _, _ = gallery
+    add_page(COLLECTION, [1, 2])
+    monkeypatch.setattr(backend.vision.service, "_vision_call", lambda *args, **kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
+    first = _start_discovery(monkeypatch, [COLLECTION])
+    assert runs.work_once(Event())
+    assert _detail(first)["sources"][0]["status"] == "failed"
+    _insert_ledger_source("hint-src", "https://gallery.example/hint-only", name="目录线索")
+    monkeypatch.setattr(backend.vision.service, "_vision_call", lambda *args, **kwargs: VISION_RELATED)
+    prompts = []
+    search = search_mod.search
+
+    def capture(prompt):
+        prompts.append(json.loads(prompt.split("\n")[-1]))
+        return search(prompt)
+
+    requests.clear()
+    blocked = _start_discovery(monkeypatch, [COLLECTION])
+    monkeypatch.setattr(search_mod, "search", capture)
+    assert runs.work_once(Event())
+    candidate = _detail(blocked)["discovery"]["candidates"][0]
+    assert candidate["state"] == "duplicate" and "未允许从来源台账" in candidate["detail"]
+    assert prompts and prompts[0]["directory_hints"] == []
     assert not requests
+
+
+def test_ledger_option_still_collects_a_search_hit_outside_the_seed(gallery, monkeypatch):
+    add_page, _, _, adapter_calls, _, _ = gallery
+    add_page(COLLECTION, [1, 2])
+    monkeypatch.setattr(backend.vision.service, "_vision_call", lambda *args, **kwargs: {"relevance": "unrelated", "subject": "", "reason": "无关"})
+    first = _start_discovery(monkeypatch, [COLLECTION])
+    assert runs.work_once(Event())
+    source_id = _detail(first)["sources"][0]["source_id"]
+    with backend.db.connect() as db:
+        db.execute("UPDATE gallery_sources SET subject='化学'")
+        db.execute("UPDATE sources SET disciplines='化学'")
+    monkeypatch.setattr(backend.vision.service, "_vision_call", lambda *args, **kwargs: VISION_RELATED)
+    add_page(COLLECTION, [1, 2, 3])
+    prompts = []
+    search = search_mod.search
+
+    def capture(prompt):
+        prompts.append(json.loads(prompt.split("\n")[-1]))
+        return search(prompt)
+
+    nxt = _start_discovery(monkeypatch, [COLLECTION], prefer_ledger=True)
+    monkeypatch.setattr(search_mod, "search", capture)
+    assert runs.work_once(Event())
+    candidate = _detail(nxt)["discovery"]["candidates"][0]
+    assert candidate["source_id"] == source_id and candidate["state"] == "succeeded"
+    assert "补做首采" in candidate["detail"]
+    assert COLLECTION not in prompts[0]["exclude"]
+    assert len(adapter_calls) == 0
+
+
+def test_prefer_ledger_collects_uncollected_then_ready_galleries_before_search(gallery, monkeypatch):
+    add_page, requests, _, adapter_calls, _, _ = gallery
+    add_page(SECOND, [3])
+    ready_batch = _start_discovery(monkeypatch, [SECOND])
+    assert runs.work_once(Event())
+    ready_id = _detail(ready_batch)["sources"][0]["source_id"]
+    add_page(SECOND, [3, 4])
+    fresh, paused, manual, chem = (
+        "https://gallery.example/fresh", "https://gallery.example/paused",
+        "https://gallery.example/manual", "https://gallery.example/chem")
+    add_page(fresh, [1, 2])
+    add_page(paused, [5])
+    add_page(manual, [6])
+    add_page(chem, [7])
+    _insert_ledger_source("fresh-src", fresh, name="未入库图库")
+    _insert_ledger_source("paused-src", paused, name="暂停图库")
+    _insert_ledger_source("manual-src", manual, name="人工图库", access_policy="manual")
+    _insert_ledger_source("chem-src", chem, name="化学图库", disciplines="化学")
+    with backend.db.connect() as db:
+        db.execute("""INSERT INTO gallery_sources(source_id,canonical_url,state,paused,subject)
+            VALUES(?,?,'testing',1,'数学')""", ("paused-src", paused))
+    calls = []
+    search = search_mod.search
+
+    def capture(prompt):
+        calls.append(prompt)
+        return search(prompt)
+
+    before = len(adapter_calls)
+    batch_id = _start_discovery(monkeypatch, ["https://gallery.example/unused"], target=2, prefer_ledger=True)
+    monkeypatch.setattr(search_mod, "search", capture)
+    assert runs.work_once(Event())
+    detail = _detail(batch_id)
+    ids = {row["source_id"] for row in detail["sources"]}
+    assert calls == [] and detail["discovery"]["accepted_sources"] == 2
+    assert [row["source_id"] for row in detail["discovery"]["candidates"]] == ["fresh-src", ready_id]
+    assert all("优先从来源台账采集" in row["detail"] for row in detail["discovery"]["candidates"])
+    assert {"paused-src", "manual-src", "chem-src"}.isdisjoint(ids)
+    assert len(adapter_calls) == before
+    assert "https://gallery.example/unused" not in requests
+
+
+def test_ledger_attempt_limit_continues_with_search(gallery, monkeypatch):
+    add_page, requests, _, _, _, _ = gallery
+    monkeypatch.setattr(search_mod, "LEDGER_ATTEMPT_LIMIT", 1)
+    first, second = "https://gallery.example/a-ledger", "https://gallery.example/b-ledger"
+    add_page(first, [1])
+    add_page(second, [2])
+    add_page(COLLECTION, [3])
+    _insert_ledger_source("a-ledger", first, name="A台账", image_types="")
+    _insert_ledger_source("b-ledger", second, name="B台账", image_types="")
+    calls = []
+    search = search_mod.search
+
+    def capture(prompt):
+        calls.append(json.loads(prompt.split("\n")[-1]))
+        return search(prompt)
+
+    _insert_ledger_source("hint-src", "", name="只有线索", image_types="示意图")
+    batch_id = _start_discovery(monkeypatch, [COLLECTION], target=2, prefer_ledger=True)
+    monkeypatch.setattr(search_mod, "search", capture)
+    assert runs.work_once(Event())
+    detail = _detail(batch_id)
+    ids = {row["source_id"] for row in detail["sources"]}
+    assert "a-ledger" in ids and "b-ledger" not in ids and detail["discovery"]["accepted_sources"] == 2
+    assert calls and calls[0]["directory_hints"] == [{"name": "只有线索", "image_types": "示意图"}]
+    assert second not in requests
 
 
 def test_first_scan_follows_the_next_page_of_a_known_image_set(gallery, monkeypatch):

@@ -15,6 +15,7 @@ const discipline = ref("");
 const topic = ref("");
 const targetSources = ref<number>(3);
 const targetImages = ref<number>(0);
+const preferLedger = ref(false);
 type Project = { id: string; name: string; batch_count: number };
 const ungrouped = "ungrouped";
 const projects = ref<Project[]>([]), projectFilter = ref(""), batchQuery = ref(""), statusFilter = ref("");
@@ -104,6 +105,7 @@ async function openCreate() {
   discoveryConfig.value = null;
   targetSources.value = 3;
   targetImages.value = 0;
+  preferLedger.value = false;
   try {
     discoveryConfig.value = await api("/settings/discovery");
   } catch (e) {
@@ -116,7 +118,7 @@ async function createDiscovery() {
   try {
     const result = await api<{ id: string }>("/batches", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "discovery", name: batchName.value, discipline: discipline.value, topic: topic.value, target_sources: targetSources.value, target_images: targetImages.value || 0, project_id: batchProject.value }),
+      body: JSON.stringify({ kind: "discovery", name: batchName.value, discipline: discipline.value, topic: topic.value, target_sources: targetSources.value, target_images: targetImages.value || 0, project_id: batchProject.value, prefer_ledger: preferLedger.value }),
     });
     open.value = false;
     batchName.value = "";
@@ -318,7 +320,11 @@ onMounted(async () => {
       <el-form-item label="探索主题"><el-input v-model="topic" maxlength="200" placeholder="可选，例如工程制图中的剖视图" /></el-form-item>
       <el-form-item label="目标新图库数">
         <el-input-number v-model="targetSources" :min="1" :precision="0" />
-        <p class="muted target-help">首次有合格图片入库的图库计入目标，含已登记后补做首采的图库。达到目标或连续三轮没有新候选时结束。</p>
+        <p class="muted target-help">首次有合格图片入库的图库计入目标。达到目标或连续三轮没有新候选时结束。</p>
+      </el-form-item>
+      <el-form-item>
+        <el-checkbox v-model="preferLedger">优先从来源台账获取采集源</el-checkbox>
+        <p class="muted">勾选后先采集尚未入库的来源，以及已验证、可续采的图库；仍少于目标新图库数时再网页搜索。不勾选则本批不从台账取源。</p>
       </el-form-item>
     </template>
     <el-form-item v-else label="选择来源">

@@ -23,7 +23,7 @@ const summary = ref<Data | null>(null);
 const detail = ref<Detail | null>(null);
 const error = ref(""), loading = ref(false);
 const taskPage = ref(1), candidatePage = ref(1), pageSize = 100;
-const startingVision = ref(false), stoppingVision = ref(false), resumeOpen = ref(false), retryingSources = ref(false);
+const startingVision = ref(false), stoppingVision = ref(false), resumeOpen = ref(false), retryingSources = ref(false), revalidating = ref(false);
 const sourceTable = ref(), selectedIds = ref<string[]>([]);
 let restoringSelection = false, selectionEpoch = 0;
 const visionStates = (Object.keys(visionLabels) as VisionState[]).filter(key => key !== "not_applicable");
@@ -140,6 +140,23 @@ async function retry(row: Data) {
     await refresh();
   } catch (e) { ElMessage.error((e as Error).message); }
 }
+async function revalidateSource(row: Data) {
+  if (revalidating.value) return;
+  try {
+    await ElMessageBox.confirm("将按当前页面重新验证这个来源，并由 Agent 重做采集规则。已经入库的图片会保留。模型调用可能计费。", "重新验证", { confirmButtonText: "重新验证", cancelButtonText: "取消" });
+  } catch { return; }
+  if (revalidating.value) return;
+  revalidating.value = true;
+  try {
+    const result = await api<{ id: string }>(`/sources/${encodeURIComponent(String(row.source_id))}/run`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revalidate: true }),
+    });
+    ElMessage.success("重新验证已排队");
+    await router.push("/batches/" + result.id);
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { revalidating.value = false; }
+}
 async function stopVision() {
   if (vision.value?.job?.status !== "running" || stoppingVision.value) return;
   stoppingVision.value = true;
@@ -251,7 +268,7 @@ onUnmounted(() => { stop(); requestId++; });
         <el-table-column label="进度" width="160"><template #default="{ row }"><el-progress :percentage="row.progress || 0" /></template></el-table-column>
         <el-table-column prop="collected_count" label="已入库" width="90" />
         <el-table-column prop="error" label="错误/说明" min-width="220" show-overflow-tooltip />
-        <el-table-column label="操作" width="110"><template #default="{ row }"><el-button v-if="retryable(row)" link type="primary" :disabled="retryBlocked" @click="retry(row)">{{ row.status === "partial" ? "继续采集" : "重试来源" }}</el-button></template></el-table-column>
+        <el-table-column label="操作" width="120"><template #default="{ row }"><el-button v-if="retryable(row)" link type="primary" :disabled="retryBlocked" @click="retry(row)">{{ row.status === "partial" ? "继续采集" : "重试来源" }}</el-button><el-button v-else-if="row.low_yield" link type="primary" :disabled="revalidating" @click="revalidateSource(row)">重新验证</el-button></template></el-table-column>
       </el-table>
       <el-pagination v-if="detail.source_total > pageSize" v-model:current-page="taskPage" :page-size="pageSize" :total="detail.source_total" layout="total, prev, pager, next" @current-change="refresh" />
     </section>

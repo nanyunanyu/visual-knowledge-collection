@@ -244,5 +244,5 @@ def _event(batch_id: str, source_id: str | None, stage: str, status: str, detail
         if source_id:
             progress = {"adapter": 5, "validation": 20, "collect": 60, "vision": 85, "complete": 100}.get(stage, 0)
             db.execute("UPDATE batch_sources SET stage=?,status=?,error=?,progress=GREATEST(progress,?),updated_at=? WHERE batch_id=? AND source_id=?",
-                       (stage, source_status or status, detail[:2000] if status in {"failed", "partial", "no_images", "skipped"} else "", progress, storage.now(), batch_id, source_id))
+                       (stage, source_status or status, detail[:2000] if status in {"failed", "partial", "no_images", "skipped", "succeeded"} else "", progress, storage.now(), batch_id, source_id))
         db.commit()

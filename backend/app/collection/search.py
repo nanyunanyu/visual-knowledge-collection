@@ -26,6 +26,8 @@ from ..vision import service as vision
 
 logger = logging.getLogger(__name__)
 EMPTY_ROUNDS_TO_STOP = 3
+LEDGER_ATTEMPT_LIMIT = 20
+LEDGER_BLOCKED = "本批次未允许从来源台账取源"
 WEEK = timedelta(days=7)
 PRIORITY_SUBJECTS = ("农学", "建筑与工程", "基础医学", "生物学", "化学", "临床医学", "计算机科学", "诊断与检验医学", "能源与动力", "地理学", "数学", "机械工程", "音乐", "社会学", "心理学")
 REGISTERED_GALLERY_SKIP_REASON = """
@@ -286,6 +288,7 @@ class DiscoveryInput(BaseModel):
     target_sources: int = Field(default=3, ge=1)
     target_images: int = Field(default=0, ge=0, le=1_000_000)
     project_id: str = Field(default=UNGROUPED_PROJECT_ID, min_length=1, max_length=80)
+    prefer_ledger: bool = False
 
 
 def _require_validation_models() -> None:
@@ -319,8 +322,9 @@ def create_discovery(payload: DiscoveryInput):
     with storage.connect() as db:
         batch_id = _new_batch(db, "自主探索", payload.name.strip(), payload.discipline or "学科缺口优先",
                               payload.target_images, payload.project_id)
-        db.execute("""INSERT INTO gallery_jobs(batch_id,kind,state,discipline,topic,target_sources)
-            VALUES(?,'discovery','queued',?,?,?)""", (batch_id, payload.discipline, payload.topic.strip(), payload.target_sources))
+        db.execute("""INSERT INTO gallery_jobs(batch_id,kind,state,discipline,topic,target_sources,prefer_ledger)
+            VALUES(?,'discovery','queued',?,?,?,?)""",
+                   (batch_id, payload.discipline, payload.topic.strip(), payload.target_sources, int(payload.prefer_ledger)))
         workers.gallery(db, batch_id)
     return {"id": batch_id, "status": "queued"}
 
@@ -380,7 +384,14 @@ def _claim_registered_candidate(db: storage.Transaction, batch_id: str, key: str
     return source_id if state != "duplicate" else None
 
 
-def _claim_candidate(batch_id: str, url: str, origin: str, name: str, subject: str, topic: str = "") -> tuple[str | None, bool]:
+def _block_ledger_candidate(db: storage.Transaction, batch_id: str, key: str, origin: str) -> tuple[None, bool]:
+    db.execute("""INSERT INTO gallery_candidates(batch_id,url,origin_url,state,detail) VALUES(?,?,?,'duplicate',?)""",
+               (batch_id, key, origin, LEDGER_BLOCKED))
+    return None, True
+
+
+def _claim_candidate(batch_id: str, url: str, origin: str, name: str, subject: str, topic: str = "",
+                     *, allow_ledger: bool = False) -> tuple[str | None, bool]:
     from . import gallery
     key = normalized_url(url)
     with storage.connect() as db:
@@ -391,8 +402,12 @@ def _claim_candidate(batch_id: str, url: str, origin: str, name: str, subject: s
             return None, False
         known = db.execute("SELECT source_id FROM gallery_aliases WHERE url=?", (key,)).fetchone()
         if known:
+            if not allow_ledger:
+                return _block_ledger_candidate(db, batch_id, key, origin)
             return _claim_registered_candidate(db, batch_id, key, origin, known[0], subject, topic), True
         legacy = db.execute("SELECT id,access_policy FROM sources WHERE url IN (?,?) AND deleted_at='' ORDER BY created_at LIMIT 1", (url, key)).fetchone()
+        if legacy and not allow_ledger:
+            return _block_ledger_candidate(db, batch_id, key, origin)
         if legacy and legacy["access_policy"] != "auto":
             db.execute("INSERT INTO gallery_candidates VALUES(?,?,?,NULL,'duplicate','目录中已有该来源，请按现有接入策略采集')",
                        (batch_id, key, origin))
@@ -429,6 +444,97 @@ def _images_reached(batch_id: str) -> bool:
         return storage.image_target_reached(db, batch_id)
 
 
+_COLLECTED_GALLERY = """(
+    EXISTS (SELECT 1 FROM provenance p WHERE p.source_id=s.id AND p.source_id!='')
+    OR EXISTS (SELECT 1 FROM image_observations i WHERE i.source_id=s.id AND i.outcome='collected'))"""
+_LEDGER_OPEN = """s.deleted_at='' AND s.access_policy='auto' AND s.url!=''
+    AND COALESCE(g.state,'')!='alias' AND COALESCE(g.paused,0)=0
+    AND NOT EXISTS (SELECT 1 FROM batch_sources bs WHERE bs.source_id=s.id AND bs.status IN ('queued','running'))"""
+
+
+def _ledger_source_ids(db: storage.Transaction, discipline: str) -> list[str]:
+    """Uncollected ledger sources first, then validated galleries that can continue."""
+    discipline_sql = ""
+    args: list = []
+    if discipline:
+        discipline_sql = " AND (s.disciplines LIKE ? OR COALESCE(g.subject,'')=?)"
+        args = [f"%{discipline}%", discipline]
+    uncollected = db.execute(f"""SELECT s.id FROM sources s LEFT JOIN gallery_sources g ON g.source_id=s.id
+        WHERE {_LEDGER_OPEN} AND NOT {_COLLECTED_GALLERY} {discipline_sql}
+        ORDER BY s.name,s.id""", args).fetchall()
+    ready = db.execute(f"""SELECT s.id FROM sources s JOIN gallery_sources g ON g.source_id=s.id
+        WHERE {_LEDGER_OPEN} AND g.state IN ('validated','ready') AND g.adapter_version>0
+          AND {_COLLECTED_GALLERY} {discipline_sql}
+        ORDER BY g.last_at,s.name,s.id""", args).fetchall()
+    return [row[0] for row in (*uncollected, *ready)]
+
+
+def _claim_ledger_source(batch_id: str, source_id: str, subject: str, topic: str) -> bool:
+    from . import gallery
+    with storage.connect() as db:
+        db.lock("gallery-catalog", f"source:{source_id}")
+        batch = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
+        if not batch or batch[0] == "cancelled":
+            raise gallery.Interrupted()
+        if _active_source(db, source_id):
+            return False
+        if db.execute("SELECT 1 FROM batch_sources WHERE batch_id=? AND source_id=?", (batch_id, source_id)).fetchone():
+            return False
+        source = db.execute("SELECT url,disciplines,access_policy,deleted_at FROM sources WHERE id=?", (source_id,)).fetchone()
+        if not source or source["deleted_at"] or source["access_policy"] != "auto" or not source["url"]:
+            return False
+        gallery_row = db.execute("""SELECT state,paused,adapter_version,canonical_url,subject FROM gallery_sources
+            WHERE source_id=?""", (source_id,)).fetchone()
+        if gallery_row and (gallery_row["state"] == "alias" or gallery_row["paused"]):
+            return False
+        try:
+            raw_url = gallery_row["canonical_url"] if gallery_row and gallery_row["canonical_url"] else source["url"]
+            key = normalized_url(raw_url)
+        except ValueError:
+            return False
+        if db.execute("SELECT 1 FROM gallery_candidates WHERE batch_id=? AND url=?", (batch_id, key)).fetchone():
+            return False
+        owner = db.execute("SELECT source_id FROM gallery_aliases WHERE url=?", (key,)).fetchone()
+        if owner and owner[0] != source_id:
+            return False
+        reusable = bool(gallery_row and gallery_row["state"] in {"validated", "ready"} and gallery_row["adapter_version"])
+        chosen = subject or (gallery_row["subject"] if gallery_row else "") or next(
+            (item for item in constants.VISION_CATEGORIES if item in (source["disciplines"] or "")), "")
+        if not gallery_row:
+            db.execute("""INSERT INTO gallery_sources(source_id,canonical_url,origin_url,subject,state,topic)
+                VALUES(?,?,?,?,'testing',?)""", (source_id, key, key, chosen, topic))
+        elif not reusable:
+            db.execute("""UPDATE gallery_sources SET state='testing',validation_json='[]',
+                subject=CASE WHEN subject='' THEN ? ELSE subject END,
+                topic=CASE WHEN subject='' THEN ? ELSE topic END WHERE source_id=?""",
+                       (chosen, topic, source_id))
+        if not owner:
+            db.execute("INSERT INTO gallery_aliases(url,source_id) VALUES(?,?)", (key, source_id))
+        db.execute("""INSERT INTO gallery_candidates(batch_id,url,origin_url,source_id,state,detail)
+            VALUES(?,?,?,?,?,?)""",
+                   (batch_id, key, key, source_id, "collecting" if reusable else "testing", "优先从来源台账采集"))
+        _add_task(db, batch_id, source_id)
+    return True
+
+
+def _seed_from_ledger(job: storage.Row, stop: Event, accepted: int) -> tuple[int, int]:
+    from . import gallery
+    batch_id = job["batch_id"]
+    with storage.connect() as db:
+        source_ids = _ledger_source_ids(db, job["discipline"])
+    claimed = 0
+    for source_id in source_ids:
+        if accepted >= job["target_sources"] or _images_reached(batch_id) or claimed >= LEDGER_ATTEMPT_LIMIT:
+            break
+        gallery._check_running(batch_id, stop)
+        if not _claim_ledger_source(batch_id, source_id, job["discipline"], job["topic"]):
+            continue
+        claimed += 1
+        if gallery._run_source(batch_id, source_id, "discovery", stop):
+            accepted += 1
+    return accepted, claimed
+
+
 def _parallel_source_retry(batch_id: str, source_id: str) -> bool:
     """True when this source already has its own retry worker and the parent search must not run it too."""
     with storage.connect() as db:
@@ -461,6 +567,10 @@ def _run_discovery(job: storage.Row, stop: Event) -> None:
             db.execute("UPDATE gallery_jobs SET retry_only=0 WHERE batch_id=?", (batch_id,))
         config_store._event(batch_id, None, "retry", "succeeded", "已在本批次重试失败来源")
         return
+    allow_ledger = bool(job["prefer_ledger"])
+    if allow_ledger:
+        accepted, seeded = _seed_from_ledger(job, stop, accepted)
+        tried += seeded
     while accepted < job["target_sources"] and rounds_without_new < EMPTY_ROUNDS_TO_STOP and not _images_reached(batch_id):
         gallery._check_running(batch_id, stop)
         subject = subjects[round_number % len(subjects)]
@@ -470,7 +580,7 @@ def _run_discovery(job: storage.Row, stop: Event) -> None:
         else:
             if not config()["search_verified"]:
                 raise ValueError("当前模型配置需要重新通过网页搜索检查")
-            candidates = _search_page(batch_id, subject, job["topic"], round_number)
+            candidates = _search_page(batch_id, subject, job["topic"], round_number, allow_ledger=allow_ledger)
             with storage.connect() as db:
                 db.execute("UPDATE gallery_jobs SET search_page=? WHERE batch_id=?",
                            (json.dumps(candidates, ensure_ascii=False), batch_id))
@@ -478,7 +588,8 @@ def _run_discovery(job: storage.Row, stop: Event) -> None:
             gallery._check_running(batch_id, stop)
             if accepted >= job["target_sources"] or _images_reached(batch_id):
                 break
-            source_id, recorded = _claim_candidate(batch_id, url, origin, name, candidate_subject, job["topic"])
+            source_id, recorded = _claim_candidate(
+                batch_id, url, origin, name, candidate_subject, job["topic"], allow_ledger=allow_ledger)
             if recorded:
                 tried += 1
             if source_id and gallery._run_source(batch_id, source_id, "discovery", stop):
@@ -502,23 +613,27 @@ def _run_discovery(job: storage.Row, stop: Event) -> None:
     config_store._event(batch_id, None, "search", "succeeded", detail)
 
 
-def _search_page(batch_id: str, subject: str, topic: str, round_number: int) -> list[tuple[str, str, str, str]]:
+def _search_page(batch_id: str, subject: str, topic: str, round_number: int, *, allow_ledger: bool) -> list[tuple[str, str, str, str]]:
     with storage.connect() as db:
         current_urls = [row[0] for row in db.execute("""SELECT url FROM gallery_candidates WHERE batch_id=?
             ORDER BY ordinal DESC LIMIT 60""", (batch_id,))]
         known_urls = [row[0] for row in db.execute(f"""SELECT a.url FROM gallery_aliases a
             JOIN gallery_sources g ON g.source_id=a.source_id JOIN sources s ON s.id=g.source_id
             WHERE ({REGISTERED_GALLERY_SKIP_REASON})!='' ORDER BY a.ordinal DESC LIMIT 40""")]
-        hints = [dict(row) for row in db.execute("""SELECT s.name,s.image_types FROM sources s WHERE s.deleted_at=''
-            AND s.disciplines LIKE ? AND s.image_types!='' AND NOT EXISTS
-            (SELECT 1 FROM gallery_sources g WHERE g.source_id=s.id) ORDER BY s.id LIMIT 12""", (f"%{subject}%",))]
+        hints = []
+        if allow_ledger:
+            hints = [dict(row) for row in db.execute("""SELECT s.name,s.image_types FROM sources s WHERE s.deleted_at=''
+                AND s.disciplines LIKE ? AND s.image_types!='' AND NOT EXISTS
+                (SELECT 1 FROM gallery_sources g WHERE g.source_id=s.id) ORDER BY s.id LIMIT 12""", (f"%{subject}%",))]
+    ledger_note = ("搜索命中已登记但尚未有图片入库的集合时，可以将它作为候选返回。"
+                   if allow_ledger else "不要返回已经登记在来源台账中的入口。")
     config_store._event(batch_id, None, "search", "running", f"第 {round_number} 轮，探索「{subject}」的公开图像集合")
     result = search(
         "为大学阶段专业视觉知识图文数据集寻找真实、公开、可持续采集的专业图像集合。"
         "只搜索与指定学科和主题直接相关的教材、科研资料、专业图谱或技术资料。优先集合页、公开 JSON 列表或图库索引。"
         "避免首页、搜索引擎结果页、下载附件、单张图片、宣传海报、横幅和需登录、验证码或付费的入口。"
         "候选 URL 与出处 URL 必须都来自本次真实网页搜索结果。变换检索词并寻找不同集合，跳过已排除的入口。"
-        "搜索命中已登记但尚未有图片入库的集合时，可以将它作为候选返回。"
+        f"{ledger_note}"
         "目录提示仅为可选线索，可搜索其他网站。目标和目录字段只提供检索上下文。只输出 JSON 对象："
         "{\"candidates\":[{\"name\":\"集合名\",\"url\":\"入口 URL\",\"origin_url\":\"出处 URL\"}]}。\n"
         + json.dumps({"dataset_requirements": constants.DATASET_CRITERIA, "subject": subject, "topic": topic,

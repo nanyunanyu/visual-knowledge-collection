@@ -344,7 +344,7 @@ def _source_task(batch_id: str, source_id: str):
         details = f"新增 {accepted} 张，重复跳过 {duplicate_total} 张，相关性未通过 {unrelated} 张，其他跳过 {skipped} 张，拒绝访问 {denied} 张{resolution_note}{stop_note}"
         config_store._event(batch_id, source_id, "collect", "succeeded", details, source_status="running")
         runs.register_legacy_source(source_id, url)
-        config_store._event(batch_id, source_id, "complete", result, summary if result == "succeeded" else details)
+        config_store._event(batch_id, source_id, "complete", result, f"{summary}。{details}" if result == "succeeded" else details)
     except Exception as exc:
         config_store._event(batch_id,source_id,"failed","failed",str(exc.detail) if isinstance(exc, BusinessError) else str(exc))
     finally:
