@@ -251,3 +251,37 @@ def test_bulk_pause_resume_policy_and_manual_batch(monkeypatch):
         assert tuple(batch) == ("Selected candidates", 43)
         assert connection.execute("SELECT source_id FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0] == "candidate"
         assert connection.execute("SELECT count(*) FROM batch_sources WHERE source_id='gallery' AND status='queued'").fetchone()[0] == 1
+
+
+def test_pasted_addresses_insert_duplicates_and_skip_the_agent(monkeypatch):
+    from app.errors import BusinessError
+
+    agent = mock_agent(monkeypatch, lambda body: (_ for _ in ()).throw(AssertionError("不应调用 Agent")))
+    text = "\nhttps://Fresh.example.org/gallery\nexample.com\nhttps://fresh.example.org/gallery\nnot a url\nhttp://127.0.0.1/local\n"
+    response = client.post(f"{imports}/text", json={"text": text})
+    assert response.status_code == 202, response.text
+    task = response.json()
+    assert task["filename"] == "粘贴的来源地址"
+    service.execute(task["job_id"], heartbeat=False)
+    result = detail(task)
+    assert result["counts"] == {"inserted": 2, "filled": 0, "duplicate": 0, "needs_review": 2}
+    assert agent.call_count == 0
+    stored = {item["name"]: item["url"] for item in client.get("/api/v1/sources").json()["items"]}
+    assert stored["fresh.example.org/gallery"] == "https://fresh.example.org/gallery"
+    assert stored["example.com"] == "https://example.com/"
+    assert {row["raw"] for row in result["items"] if row["status"] == "needs_review"} == {"not a url", "http://127.0.0.1/local"}
+    again = client.post(f"{imports}/text", json={"text": "https://fresh.example.org/gallery\nhttps://example.com/"})
+    assert again.status_code == 202, again.text
+    service.execute(again.json()["job_id"], heartbeat=False)
+    assert detail(again.json())["counts"]["duplicate"] == 2
+    assert agent.call_count == 0
+    with pytest.raises(BusinessError) as raised:
+        parsing.parse_pasted_urls("\n".join(f"https://many.example/{index}" for index in range(501)))
+    assert raised.value.status_code == 422
+
+
+def test_pasted_addresses_reject_when_nothing_is_valid():
+    response = client.post(f"{imports}/text", json={"text": "hello\nsee https://two.example/ and more"})
+    assert response.status_code == 422, response.text
+    assert "第 1 行" in response.json()["detail"] and "第 2 行" in response.json()["detail"]
+    assert client.get(imports).json()["total"] == 0

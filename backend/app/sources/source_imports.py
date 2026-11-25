@@ -8,12 +8,19 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .. import db as storage, workers
 from ..errors import BusinessError
-from .source_import_parsing import FIELDS, FORMATS, canonical_url, extract, normalize, url_candidates
+from .source_import_parsing import (
+    FIELDS, FORMATS, canonical_url, extract, normalize, parse_pasted_urls, pasted_source_name, url_candidates,
+)
 
 MAX_BYTES = 20 * 1024 * 1024
 MAX_FILES = 5
 STATUSES = ("inserted", "filled", "duplicate", "needs_review")
 DESCRIPTIVE = FIELDS[2:]
+
+
+class PastedImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=200_000)
 
 
 class CorrectSource(BaseModel):
@@ -40,6 +47,19 @@ def queue_files(files):
                        (import_id, filename, kind, data, job_id))
             results.append({"id": import_id, "job_id": job_id, "filename": filename, "status": "queued"})
     return results
+
+
+def queue_pasted_text(payload: PastedImport):
+    lines = parse_pasted_urls(payload.text)
+    valid = [line for line in lines if line.url]
+    if not valid:
+        if not lines:
+            raise BusinessError(422, "没有可导入的来源地址")
+        shown = "、".join(f"第 {line.line} 行" for line in lines[:20])
+        if len(lines) > 20:
+            shown += f" 等 {len(lines)} 行"
+        raise BusinessError(422, f"没有有效的来源地址：{shown}")
+    return queue_files([("粘贴的来源地址", "urls", payload.text.encode())])[0]
 
 
 def file_info(filename):
@@ -147,22 +167,39 @@ class CatalogMatches:
         return "inserted", "", source_id
 
 
+def _pasted_rows(content):
+    text = bytes(content).decode()
+    rows = []
+    for line in parse_pasted_urls(text):
+        values = dict.fromkeys(FIELDS, "")
+        reason = line.reason
+        if line.url:
+            values["name"] = pasted_source_name(line.url)
+            values["url"] = line.url
+            reason = ""
+        rows.append((line.line, f"第 {line.line} 行", line.raw, values, reason))
+    return rows
+
+
 def run_import(import_id, job_id):
     with storage.connect() as db:
         task = db.execute("SELECT format,content,completed FROM source_imports WHERE id=? AND job_id=?",
                           (import_id, job_id)).fetchone()
     if not task or task["completed"]:
         return {"import_id": import_id}
-    units = extract(task["format"], task["content"])
-    results = list(normalize(units))
+    if task["format"] == "urls":
+        results = _pasted_rows(task["content"])
+    else:
+        results = [(ordinal, unit.location, unit.raw, row, reason)
+                   for ordinal, unit, row, reason in normalize(extract(task["format"], task["content"]))]
     with storage.connect() as db:
         db.lock("gallery-catalog", f"source-import:{import_id}")
         catalog = CatalogMatches(db)
-        for ordinal, unit, row, reason in results:
+        for ordinal, location, raw, row, reason in results:
             status, reason, source_id = ("needs_review", reason, None) if reason else catalog.save(row)
             db.execute("""INSERT INTO source_import_rows(import_id,ordinal,location,raw,values_json,status,reason,source_id)
                 VALUES(?,?,?,?,CAST(? AS jsonb),?,?,?)""",
-                       (import_id, ordinal, unit.location, unit.raw, json.dumps(row), status, reason, source_id))
+                       (import_id, ordinal, location, raw, json.dumps(row), status, reason, source_id))
         db.execute("UPDATE source_imports SET completed=true,content=NULL WHERE id=? AND job_id=?", (import_id, job_id))
     return {"import_id": import_id}
 

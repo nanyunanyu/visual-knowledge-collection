@@ -13,7 +13,7 @@ from .. import constants, workers
 from .. import db as storage
 from ..errors import BusinessError
 from . import gallery, search
-from .search import check_manual_source, recover_legacy_jobs, register_legacy_source
+from .search import check_manual_source, continuable_gallery, recover_legacy_jobs, register_legacy_source
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 2
@@ -131,6 +131,7 @@ def queue_gallery_sources(db: storage.Transaction, batch_id: str, source_ids: li
             WHERE batch_id=? AND source_id=?""", (storage.now(), batch_id, source_id))
         workers.submit(db, "gallery_source", scope=f"gallery:{batch_id}:{source_id}", batch_id=batch_id,
                        source_id=source_id, payload={"gallery_kind": job["kind"]})
+    db.execute("UPDATE gallery_jobs SET detail='' WHERE batch_id=? AND state='failed'", (batch_id,))
     db.execute("UPDATE batches SET status='running' WHERE id=? AND status!='cancelled'", (batch_id,))
     return True
 

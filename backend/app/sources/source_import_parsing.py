@@ -8,6 +8,7 @@ import re
 import unicodedata
 import zipfile
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from openpyxl import load_workbook
 
@@ -17,6 +18,8 @@ from ..infrastructure import agent, provider
 from ..errors import BusinessError
 
 FORMATS = {"xlsx", "csv", "md", "txt"}
+MAX_PASTE_URLS = 500
+MAX_PASTE_CHARS = 200_000
 FIELDS = ("name", "url", "category", "disciplines", "image_types", "estimated_scale", "license", "acquisition", "priority", "notes")
 ALIASES = {
     "name": ("来源名称", "来源", "图库名称", "网站名称", "名称", "name", "source name", "title"),
@@ -244,6 +247,66 @@ def extract(kind, data):
         raise
     except Exception as exc:
         raise BusinessError(400, "无法读取文件，请检查格式或重新导出后上传") from exc
+
+
+@dataclass(frozen=True)
+class PastedUrl:
+    line: int
+    raw: str
+    url: str
+    reason: str
+
+
+def pasted_source_name(url: str) -> str:
+    parts = urlsplit(url)
+    path = parts.path or "/"
+    name = parts.hostname or ""
+    if path not in {"", "/"}:
+        name += path
+    return name[:150]
+
+
+def _one_public_url(text: str) -> str:
+    found = url_candidates(text)
+    if len(found) != 1:
+        raise ValueError("每行只能有一个来源地址" if len(found) > 1 else "不是一个有效的公开 HTTP(S) 地址")
+    url = found[0]
+    prefixed = text if "://" in text else "https://" + text
+    try:
+        if canonical_url(prefixed) != canonical_url(url):
+            raise ValueError
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("不是一个有效的公开 HTTP(S) 地址") from exc
+    return url
+
+
+def parse_pasted_urls(text: str) -> list[PastedUrl]:
+    """One public address per non-empty line. Duplicate canonical URLs are kept once."""
+    if len(text) > MAX_PASTE_CHARS or "\x00" in text:
+        raise BusinessError(422, "粘贴内容超过 20 万字符或包含无效字符")
+    seen: set[str] = set()
+    parsed: list[PastedUrl] = []
+    valid = 0
+    for number, raw_line in enumerate(text.splitlines(), 1):
+        raw = raw_line.strip()
+        if not raw:
+            continue
+        try:
+            if any(char.isspace() for char in raw):
+                raise ValueError("每行只能有一个来源地址")
+            url = _one_public_url(raw)
+        except ValueError as exc:
+            parsed.append(PastedUrl(number, raw, "", str(exc)))
+            continue
+        key = canonical_url(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        valid += 1
+        if valid > MAX_PASTE_URLS:
+            raise BusinessError(422, "一次最多粘贴 500 个来源地址")
+        parsed.append(PastedUrl(number, raw, url, ""))
+    return parsed
 
 
 def canonical_url(value):

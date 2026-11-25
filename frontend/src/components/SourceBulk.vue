@@ -16,6 +16,7 @@ const emit = defineEmits<{ changed: [] }>();
 const router = useRouter();
 const open = ref(false), busy = ref(false), error = ref(""), action = ref<Action>("create_batch"), scope = ref<Selection>();
 const name = ref(""), target = ref(0), project = ref("ungrouped"), projects = ref<{ id: string; name: string }[]>([]);
+const creatingProject = ref(false), projectName = ref(""), savingProject = ref(false);
 const policy = ref<"keep" | "auto" | "credentials" | "manual">("keep"), hostsMode = ref<"keep" | "replace" | "clear">("keep"), hosts = ref("");
 const preview = ref<Preview>(), result = ref<Result>(), skipPage = ref(1), skipSize = 20;
 const skipped = computed(() => result.value?.skipped || preview.value?.skipped || []);
@@ -58,6 +59,26 @@ async function apply() {
   finally { busy.value = false; }
 }
 
+function openNewProject() {
+  projectName.value = "";
+  creatingProject.value = true;
+}
+async function saveNewProject() {
+  const trimmed = projectName.value.trim();
+  if (!trimmed || savingProject.value) return;
+  savingProject.value = true;
+  try {
+    const saved = await api<{ id: string }>("/projects", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: trimmed }),
+    });
+    projects.value = await api("/projects");
+    project.value = saved.id;
+    creatingProject.value = false;
+    ElMessage.success("项目已创建");
+  } catch (e) { ElMessage.error((e as Error).message); }
+  finally { savingProject.value = false; }
+}
+
 async function showBatches() {
   if (!result.value?.batch_ids.length) return;
   open.value = false;
@@ -77,7 +98,7 @@ async function showBatches() {
       <el-form v-if="!preview && action === 'create_batch'" label-position="top" @submit.prevent="requestPreview">
         <el-form-item label="批次名称"><el-input v-model="name" maxlength="200" placeholder="留空自动命名" /></el-form-item>
         <div class="bulk-form-row">
-          <el-form-item label="所属项目"><el-select v-model="project" filterable><el-option v-for="item in projects" :key="item.id" :label="item.name" :value="item.id" /></el-select></el-form-item>
+          <el-form-item label="所属项目"><el-select v-model="project" filterable style="width:100%"><el-option v-for="item in projects" :key="item.id" :label="item.name" :value="item.id" /><template #footer><el-button link type="primary" @click="openNewProject">新建项目</el-button></template></el-select></el-form-item>
           <el-form-item label="目标图片数"><el-input-number v-model="target" :min="0" :max="1000000" :precision="0" /><span class="muted bulk-help">0 表示不限</span></el-form-item>
         </div>
       </el-form>
@@ -102,6 +123,12 @@ async function showBatches() {
       <el-button v-else-if="!result && preview.eligible" type="primary" :loading="busy" @click="apply">确认{{ actions[action] }}</el-button>
       <el-button v-if="error && preview && !result" link :disabled="busy" @click="preview = undefined; requestPreview()">重新预览</el-button>
     </template>
+  </el-dialog>
+  <el-dialog v-model="creatingProject" title="新建项目" width="min(420px, calc(100vw - 32px))" append-to-body align-center>
+    <el-form label-position="top" @submit.prevent="saveNewProject">
+      <el-form-item label="项目名称"><el-input v-model="projectName" maxlength="120" /></el-form-item>
+    </el-form>
+    <template #footer><el-button :disabled="savingProject" @click="creatingProject = false">取消</el-button><el-button type="primary" :loading="savingProject" :disabled="!projectName.trim()" @click="saveNewProject">保存</el-button></template>
   </el-dialog>
 </template>
 

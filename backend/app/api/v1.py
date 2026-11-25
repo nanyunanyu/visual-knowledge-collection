@@ -88,6 +88,11 @@ async def upload_source_files(files: Annotated[list[UploadFile], File()]):
     return {"items": items, "rejected": rejected}
 
 
+@router.post("/sources/imports/text", status_code=202)
+def import_pasted_sources(payload: source_imports.PastedImport):
+    return source_imports.queue_pasted_text(payload)
+
+
 router.add_api_route("/sources/imports", source_imports.list_imports, methods=["GET"])
 router.add_api_route("/sources/imports/{import_id}", source_imports.import_detail, methods=["GET"])
 router.add_api_route("/sources/imports/{import_id}/retry", source_imports.retry_import, methods=["POST"], status_code=202)

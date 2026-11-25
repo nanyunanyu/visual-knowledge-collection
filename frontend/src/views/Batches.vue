@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, date, statusText, statusType, type Data } from "../api";
+import { parsePastedUrls } from "../pastedUrls";
 const rows=ref<Data[]>([]),sources=ref<Data[]>([]),loading=ref(false),open=ref(false),busy=ref(false),selected=ref<string[]>([]),batchName=ref("");
 const route=useRoute(),router=useRouter(),zipInput=ref<HTMLInputElement>(),importing=ref(false);
 const sourcesLoading = ref(false), sourcesError = ref(""), sourceQuery = ref(""), sourcePage = ref(1), sourceTotal = ref(0);
@@ -16,6 +17,11 @@ const topic = ref("");
 const targetSources = ref<number>(3);
 const targetImages = ref<number>(0);
 const preferLedger = ref(false);
+const pastedText = ref("");
+const pastedLines = computed(() => parsePastedUrls(pastedText.value));
+const validPasted = computed(() => pastedLines.value.filter(line => line.url).map(line => line.url));
+const invalidPasted = computed(() => pastedLines.value.filter(line => !line.url));
+const projectAssign = ref<"filter" | "batch">("filter");
 type Project = { id: string; name: string; batch_count: number };
 const ungrouped = "ungrouped";
 const projects = ref<Project[]>([]), projectFilter = ref(""), batchQuery = ref(""), statusFilter = ref("");
@@ -47,6 +53,13 @@ async function load() {
 function editProject(project: Project | null = null) {
   editingProject.value = project;
   projectName.value = project?.name || "";
+  projectAssign.value = "filter";
+  projectDialog.value = true;
+}
+function createBatchProject() {
+  editingProject.value = null;
+  projectName.value = "";
+  projectAssign.value = "batch";
   projectDialog.value = true;
 }
 async function saveProject() {
@@ -59,8 +72,11 @@ async function saveProject() {
       method: project ? "PATCH" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
     });
     projectDialog.value = false;
-    projectFilter.value = saved.id;
-    batchQuery.value = statusFilter.value = "";
+    if (projectAssign.value === "batch" && !project) batchProject.value = saved.id;
+    else {
+      projectFilter.value = saved.id;
+      batchQuery.value = statusFilter.value = "";
+    }
     ElMessage.success(project ? "项目已重命名" : "项目已创建");
     await load();
   } catch (e) { ElMessage.error((e as Error).message); }
@@ -106,6 +122,7 @@ async function openCreate() {
   targetSources.value = 3;
   targetImages.value = 0;
   preferLedger.value = false;
+  pastedText.value = "";
   try {
     discoveryConfig.value = await api("/settings/discovery");
   } catch (e) {
@@ -131,15 +148,16 @@ async function createDiscovery() {
   }
 }
 async function create() {
-  if (sourcesLoading.value || !selected.value.length || busy.value) return;
+  if (sourcesLoading.value || busy.value || (!selected.value.length && !validPasted.value.length) || validPasted.value.length > 500) return;
   busy.value = true;
   try {
     const result = await api<{ id: string }>("/batches", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "manual", name: batchName.value, source_ids: selected.value, target_images: targetImages.value || 0, project_id: batchProject.value }),
+      body: JSON.stringify({ kind: "manual", name: batchName.value, source_ids: selected.value, urls: validPasted.value, target_images: targetImages.value || 0, project_id: batchProject.value }),
     });
     open.value = false;
     selected.value = [];
+    pastedText.value = "";
     batchName.value = "";
     ElMessage.success("采集批次已启动");
     await router.push("/batches/" + result.id);
@@ -304,6 +322,7 @@ onMounted(async () => {
     <el-form-item label="所属项目">
       <el-select v-model="batchProject" filterable style="width:100%">
         <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" />
+        <template #footer><el-button link type="primary" @click="createBatchProject">新建项目</el-button></template>
       </el-select>
     </el-form-item>
     <el-form-item label="批次名称"><el-input v-model="batchName" placeholder="可留空自动生成"/></el-form-item>
@@ -328,6 +347,9 @@ onMounted(async () => {
       </el-form-item>
     </template>
     <el-form-item v-else label="选择来源">
+      <el-input v-model="pastedText" type="textarea" :rows="4" maxlength="200000" placeholder="每行一个来源地址，可直接粘贴" />
+      <p v-if="validPasted.length" class="muted paste-note">将使用 {{ validPasted.length }} 个粘贴地址{{ validPasted.length > 500 ? "，一次最多 500 个" : "" }}。已在台账中的地址会直接采集，没有的会先写入台账。</p>
+      <p v-if="invalidPasted.length" class="paste-error">第 {{ invalidPasted.map(line => line.line).join("、") }} 行不是有效的来源地址，不会提交。</p>
       <div class="source-selection">
         <el-input v-model="sourceQuery" clearable placeholder="搜索来源名称、学科、图像类型或入口链接" @input="searchSources" />
         <el-button size="small" :disabled="!sources.length || sourcesLoading || !!sourcesError" @click="selectSources(sources.map(s => s.id), true)">选中本页</el-button>
@@ -359,7 +381,7 @@ onMounted(async () => {
     <el-button @click="open=false">取消</el-button>
     <el-button v-if="createMode === 'discovery'" type="primary" :loading="busy" :disabled="!discoveryConfig?.search_verified || !validTarget" @click="createDiscovery">开始探索</el-button>
     <el-button v-if="createMode === 'manual' && sourcesError" @click="loadSources">重新加载</el-button>
-    <el-button v-else-if="createMode === 'manual'" type="primary" :loading="busy" :disabled="sourcesLoading || !selected.length" @click="create">启动采集</el-button>
+    <el-button v-else-if="createMode === 'manual'" type="primary" :loading="busy" :disabled="sourcesLoading || validPasted.length > 500 || (!selected.length && !validPasted.length)" @click="create">启动采集</el-button>
   </template>
 </el-dialog>
 <el-dialog :model-value="resumeRow !== null" title="恢复批次" width="min(480px, calc(100vw - 32px))" align-center @close="resumeRow = null">
@@ -382,6 +404,8 @@ onMounted(async () => {
 .create-mode { margin-bottom: 4px; }
 .batch-name { background: none; border: 0; padding: 0; color: #438fe1; font: inherit; cursor: pointer; text-align: left; }
 .batch-name:hover { text-decoration: underline; }
-.source-selection { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+.source-selection { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:10px 0; }
+.paste-note { margin: 6px 0 0; }
+.paste-error { margin: 6px 0 0; color: var(--el-color-danger); }
 .target-help { margin: 0 0 0 12px; }
 </style>

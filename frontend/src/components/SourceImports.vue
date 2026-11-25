@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { Document, RefreshRight, Upload, UploadFilled } from "@element-plus/icons-vue";
 import { ElMessage } from "element-plus";
 import { api, date, statusText, statusType } from "../api";
+import { parsePastedUrls } from "../pastedUrls";
 
 const props = defineProps<{ visible: boolean }>();
 const emit = defineEmits<{ changed: []; uploaded: []; active: [count: number] }>();
@@ -17,6 +18,10 @@ const statuses = Object.keys(labels) as Status[];
 const tasks = ref<ImportTask[]>([]), total = ref(0), active = ref(0), page = ref(1), pageSize = 25;
 const listBusy = ref(false), listError = ref("");
 const uploadOpen = ref(false), input = ref<HTMLInputElement>(), files = ref<File[]>([]), uploading = ref(false), drag = ref(false);
+const pasted = ref("");
+const pasteLines = computed(() => parsePastedUrls(pasted.value));
+const validPaste = computed(() => pasteLines.value.filter(line => line.url));
+const invalidPaste = computed(() => pasteLines.value.filter(line => !line.url));
 const uploadErrors = ref<UploadResult["rejected"]>([]);
 const detailOpen = ref(false), detailId = ref(""), detail = ref<ImportDetail>(), detailBusy = ref(false), detailError = ref("");
 const detailPage = ref(1), detailStatus = ref<Status | "">(""), detailSize = 50, retrying = ref("");
@@ -29,6 +34,7 @@ let timer: number | undefined, listRequest = 0, detailRequest = 0, mounted = fal
 
 function choose() {
   files.value = [];
+  pasted.value = "";
   uploadErrors.value = [];
   uploadOpen.value = true;
 }
@@ -59,20 +65,34 @@ function drop(event: DragEvent) {
 }
 
 async function upload() {
-  if (!files.value.length || uploading.value) return;
+  if (uploading.value || (!files.value.length && !validPaste.value.length) || validPaste.value.length > 500) return;
   uploading.value = true;
-  const body = new FormData();
-  for (const file of files.value) body.append("files", file);
   try {
-    const result = await api<UploadResult>("/sources/imports", { method: "POST", body });
-    uploadErrors.value = result.rejected;
-    if (!result.items.length) return;
-    for (const item of result.items) knownStatus.set(item.id, "queued");
-    files.value = [];
+    let pastedSubmitted = false;
+    let fileCount = 0;
+    if (validPaste.value.length) {
+      const item = await api<{ id: string }>("/sources/imports/text", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: pasted.value }),
+      });
+      knownStatus.set(item.id, "queued");
+      pasted.value = "";
+      pastedSubmitted = true;
+    }
+    if (files.value.length) {
+      const body = new FormData();
+      for (const file of files.value) body.append("files", file);
+      const result = await api<UploadResult>("/sources/imports", { method: "POST", body });
+      uploadErrors.value = result.rejected;
+      for (const item of result.items) knownStatus.set(item.id, "queued");
+      fileCount = result.items.length;
+      for (const item of result.rejected) ElMessage.warning(`${item.filename}：${item.reason}`);
+      if (!fileCount && !pastedSubmitted) return;
+      files.value = [];
+    }
+    if (!pastedSubmitted && !fileCount) return;
     uploadOpen.value = false;
     page.value = 1;
-    ElMessage.success(`已提交 ${result.items.length} 个文件`);
-    for (const item of result.rejected) ElMessage.warning(`${item.filename}：${item.reason}`);
+    ElMessage.success(pastedSubmitted && fileCount ? `已提交粘贴的来源地址和 ${fileCount} 个文件` : pastedSubmitted ? "已提交粘贴的来源地址" : `已提交 ${fileCount} 个文件`);
     emit("uploaded");
     await loadTasks();
   } catch (e) { ElMessage.error((e as Error).message); }
@@ -210,9 +230,12 @@ onUnmounted(() => { window.clearInterval(timer); ++listRequest; ++detailRequest;
     <ul v-if="files.length" class="import-file-list">
       <li v-for="(file, index) in files" :key="`${file.name}-${index}`"><span class="import-file"><el-icon><Document /></el-icon>{{ file.name }}</span><el-button link :disabled="uploading" :aria-label="`移除 ${file.name}`" @click="files.splice(index, 1)">移除</el-button></li>
     </ul>
+    <el-input v-model="pasted" class="paste-input" type="textarea" :rows="5" maxlength="200000" :disabled="uploading" placeholder="或粘贴来源地址，每行一个" />
+    <p v-if="validPaste.length" class="import-notes muted">将导入 {{ validPaste.length }} 个地址{{ validPaste.length > 500 ? "，一次最多 500 个" : "" }}。重复地址记为重复，无法识别的行进入待修正。</p>
+    <p v-if="invalidPaste.length" class="import-notes import-error">第 {{ invalidPaste.map(line => line.line).join("、") }} 行不是一个来源地址。</p>
     <ul v-if="uploadErrors.length" class="import-notes import-error"><li v-for="(item, index) in uploadErrors" :key="index">{{ item.filename }}：{{ item.reason }}</li></ul>
-    <p class="import-notes muted">非标准格式会发送文本片段给已配置的 Agent 服务。请勿上传凭据或敏感信息。</p>
-    <template #footer><el-button :disabled="uploading" @click="uploadOpen = false">取消</el-button><el-button type="primary" :icon="Upload" :loading="uploading" :disabled="!files.length" @click="upload">提交导入{{ files.length ? ` (${files.length})` : '' }}</el-button></template>
+    <p class="import-notes muted">文件中的非标准格式会发送文本片段给已配置的 Agent 服务。直接粘贴的地址不会调用 Agent。请勿上传凭据或敏感信息。</p>
+    <template #footer><el-button :disabled="uploading" @click="uploadOpen = false">取消</el-button><el-button type="primary" :icon="Upload" :loading="uploading" :disabled="(!files.length && !validPaste.length) || validPaste.length > 500" @click="upload">提交导入</el-button></template>
   </el-dialog>
 
   <el-dialog v-model="detailOpen" :title="detail?.filename || '导入详情'" width="min(900px, calc(100vw - 24px))" class="workspace-dialog">
@@ -277,7 +300,7 @@ onUnmounted(() => { window.clearInterval(timer); ++listRequest; ++detailRequest;
 .import-drop .el-icon { color:var(--el-color-primary); pointer-events:none; }
 .import-drop span { color:var(--el-text-color-secondary); font-size:12px; pointer-events:none; }
 .import-drop b { pointer-events:none; }
-.import-file-list,.import-notes { margin:12px 0 0; }
+.import-file-list,.import-notes,.paste-input { margin:12px 0 0; }
 .import-file-list { padding:0; list-style:none; }
 .import-file-list li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 0; border-bottom:1px solid var(--el-border-color-light); }
 .import-detail { min-height:42px; }

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 from ..errors import BusinessError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from .. import constants, workers
 from ..collection import manual, runs
 from ..infrastructure import agent
@@ -17,9 +17,16 @@ from . import projects
 
 class SourceBatchInput(BaseModel):
     name: str = Field(default="", max_length=200)
-    source_ids: list[str] = Field(min_length=1)
+    source_ids: list[str] = Field(default_factory=list)
+    urls: list[str] = Field(default_factory=list, max_length=500)
     target_images: int = Field(default=0, ge=0, le=1_000_000)
     project_id: str = Field(default=projects.UNGROUPED_PROJECT_ID, min_length=1, max_length=80)
+
+    @model_validator(mode="after")
+    def require_a_source(self):
+        if not self.source_ids and not self.urls:
+            raise ValueError("请选择来源或粘贴来源地址")
+        return self
 
 
 
@@ -35,14 +42,58 @@ def list_batches():
     return [storage.row_dict(r) for r in rows]
 
 
+def _resolve_pasted_urls(db, urls: list[str]) -> list[str]:
+    from ..sources.source_import_parsing import FIELDS, canonical_url, parse_pasted_urls, pasted_source_name
+    from ..sources.source_imports import CatalogMatches
+
+    lines = parse_pasted_urls("\n".join(urls))
+    invalid = [line.raw for line in lines if not line.url]
+    if invalid:
+        raise BusinessError(422, f"包含无效的来源地址：{'、'.join(invalid[:20])}")
+    catalog = CatalogMatches(db)
+    resolved = []
+    for line in lines:
+        if not line.url:
+            continue
+        key = canonical_url(line.url)
+        matches = {catalog.aliases[key]} if key in catalog.aliases else set(catalog.entries.get(key, ()))
+        if len(matches) > 1:
+            raise BusinessError(409, f"{line.url} 匹配多个现有来源，请改为可唯一匹配的入口")
+        if matches:
+            source_id = next(iter(matches))
+        else:
+            values = dict.fromkeys(FIELDS, "")
+            values["name"] = pasted_source_name(line.url)
+            values["url"] = line.url
+            status, reason, source_id = catalog.save(values)
+            if status == "needs_review" or not source_id:
+                raise BusinessError(409, f"{line.url}：{reason or '无法写入来源台账'}")
+        gallery = db.execute("SELECT state FROM gallery_sources WHERE source_id=?", (source_id,)).fetchone()
+        if gallery and gallery["state"] != "legacy":
+            raise BusinessError(409, f"该图库已纳入来源台账，请从台账发起续采或重新验证：{line.url}")
+        if db.execute("SELECT 1 FROM batch_sources WHERE source_id=? AND status IN ('queued','running') LIMIT 1",
+                      (source_id,)).fetchone():
+            raise BusinessError(409, f"该来源已有采集任务：{line.url}")
+        resolved.append(source_id)
+    return resolved
+
+
 def create_source_batch(payload: SourceBatchInput):
-    ids = sorted(set(payload.source_ids))
+    requested = list(dict.fromkeys(payload.source_ids))
     if not config_store._public_profile("agent")["configured"]:
         raise BusinessError(503,"请先在设置页配置主 Agent 和子 Agent 模型")
     with storage.connect() as db:
-        db.lock(*(f"source:{source_id}" for source_id in ids))
-        for start in range(0, len(ids), 500):
-            chunk = ids[start:start + 500]
+        if payload.urls:
+            db.lock("gallery-catalog")
+        db.lock(*(f"source:{source_id}" for source_id in requested))
+        pasted = _resolve_pasted_urls(db, payload.urls) if payload.urls else []
+        ids = sorted(set([*requested, *pasted]))
+        if not ids:
+            raise BusinessError(422, "请选择来源或粘贴来源地址")
+        for source_id in pasted:
+            db.lock(f"source:{source_id}")
+        for start in range(0, len(requested), 500):
+            chunk = requested[start:start + 500]
             placeholders = ",".join("?" for _ in chunk)
             count = db.execute(f"SELECT COUNT(*) FROM sources WHERE deleted_at='' AND id IN ({placeholders})", chunk).fetchone()[0]
             if count != len(chunk):
@@ -225,7 +276,10 @@ class SourceRetryInput(BaseModel):
     all: bool = False
 
 
-def _queue_manual_sources(db, batch_id: str, source_ids: list[str]) -> None:
+def _queue_manual_sources(db, batch_id: str, source_ids: list[str]) -> tuple[list[str], list[str]]:
+    """Requeue failed manual tasks in this batch. A registered gallery continues here instead of sending the user to the ledger."""
+    queued: list[str] = []
+    continued: list[str] = []
     for source_id in source_ids:
         row = db.execute("SELECT status FROM batch_sources WHERE batch_id=? AND source_id=?", (batch_id, source_id)).fetchone()
         if not row:
@@ -234,11 +288,41 @@ def _queue_manual_sources(db, batch_id: str, source_ids: list[str]) -> None:
             raise BusinessError(409, "只有失败或待继续的来源任务可以重试")
         if not db.execute("SELECT 1 FROM sources WHERE id=? AND deleted_at=''", (source_id,)).fetchone():
             raise BusinessError(409, "该来源已从目录删除，无法重试")
-        runs.check_manual_source(db, source_id)
+        gallery_id = runs.continuable_gallery(db, source_id)
+        if gallery_id and gallery_id != source_id:
+            db.lock(f"source:{gallery_id}")
+            owner = db.execute("SELECT status FROM batch_sources WHERE batch_id=? AND source_id=?",
+                               (batch_id, gallery_id)).fetchone()
+            now = storage.now()
+            if owner:
+                db.execute("""UPDATE batch_sources SET status='skipped',stage='complete',progress=100,
+                    error='同一图库已在本批次中',updated_at=? WHERE batch_id=? AND source_id=?""",
+                           (now, batch_id, source_id))
+                if owner["status"] not in {"failed", "partial"} or gallery_id in queued or gallery_id in source_ids:
+                    continue
+                source_id = gallery_id
+            else:
+                db.execute("UPDATE batch_sources SET source_id=? WHERE batch_id=? AND source_id=?",
+                           (gallery_id, batch_id, source_id))
+                source_id = gallery_id
+        if db.execute("""SELECT 1 FROM batch_sources WHERE source_id=? AND batch_id!=? AND status IN ('queued','running')""",
+                      (source_id, batch_id)).fetchone():
+            raise BusinessError(409, "该图库已有采集任务")
+        if source_id in queued:
+            continue
         db.execute("""UPDATE batch_sources SET status='queued',stage='queued',error='',attempts=attempts+1,updated_at=?
             WHERE batch_id=? AND source_id=?""", (storage.now(), batch_id, source_id))
-        workers.submit(db, "manual_source", scope=f"collect:{batch_id}:{source_id}", batch_id=batch_id, source_id=source_id)
+        if gallery_id:
+            workers.submit(db, "gallery_source", scope=f"gallery:{batch_id}:{source_id}", batch_id=batch_id,
+                           source_id=source_id, payload={"gallery_kind": "incremental"})
+            continued.append(source_id)
+        else:
+            workers.submit(db, "manual_source", scope=f"collect:{batch_id}:{source_id}", batch_id=batch_id, source_id=source_id)
+        queued.append(source_id)
+    if not queued:
+        raise BusinessError(409, "该图库已在本批次中")
     db.execute("UPDATE batches SET status='running' WHERE id=? AND status!='cancelled'", (batch_id,))
+    return queued, continued
 
 
 def retry_sources(batch_id: str, payload: SourceRetryInput):
@@ -262,10 +346,11 @@ def retry_sources(batch_id: str, payload: SourceRetryInput):
                 raise BusinessError(409, "没有可重试的来源任务")
         db.lock(*(f"source:{source_id}" for source_id in requested))
         gallery = runs.queue_gallery_sources(db, batch_id, requested)
+        continued: list[str] = []
         if not gallery:
-            _queue_manual_sources(db, batch_id, requested)
-    if gallery:
-        for source_id in requested:
+            requested, continued = _queue_manual_sources(db, batch_id, requested)
+    if gallery or continued:
+        for source_id in (requested if gallery else continued):
             config_store._event(batch_id, source_id, "retry", "queued", "在本批次重新排队", source_status="queued")
     return {"ok": True, "status": "queued", "queued": len(requested), "source_ids": requested}
 

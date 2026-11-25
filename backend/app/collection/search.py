@@ -342,6 +342,27 @@ def check_manual_source(db: storage.Transaction, source_id: str) -> None:
         raise BusinessError(409, "该图库已有采集任务")
 
 
+def continuable_gallery(db: storage.Transaction, source_id: str) -> str | None:
+    """Gallery that can continue inside the current batch. A merged alias follows its owner."""
+    seen: set[str] = set()
+    current = source_id
+    while current and current not in seen:
+        seen.add(current)
+        row = db.execute("SELECT state,adapter_version,canonical_url FROM gallery_sources WHERE source_id=?",
+                         (current,)).fetchone()
+        if not row:
+            return None
+        if row["state"] in {"ready", "validated"} and row["adapter_version"]:
+            return current
+        if row["state"] != "alias":
+            return None
+        owner = db.execute("SELECT source_id FROM gallery_aliases WHERE url=?", (row["canonical_url"],)).fetchone()
+        if not owner or owner[0] == current:
+            return None
+        current = owner[0]
+    return None
+
+
 def _source_candidates(result: SearchResult, subject: str):
     found = set()
     for item in result.candidates:

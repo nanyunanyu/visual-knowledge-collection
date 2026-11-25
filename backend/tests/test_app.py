@@ -2485,3 +2485,94 @@ def test_projects_migration_backfills_preexisting_batch():
         command.upgrade(Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")), "head")
         batch = next(row for row in client.get("/api/v1/batches").json() if row["id"] == "existing-batch")
         assert batch["project_id"] == "ungrouped" and batch["project_name"] == "未分组"
+
+
+def test_manual_batch_accepts_pasted_urls_and_keeps_source_id_batches(isolated_collector_db, monkeypatch):
+    monkeypatch.setattr(backend.config, "_public_profile", lambda _: {"configured": True})
+    now = backend.db.now()
+    with backend.db.connect() as db:
+        db.execute("INSERT INTO sources(id,name,url,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   ("known-src", "已知来源", "https://known.example/path", now, now))
+    created = client.post("/api/v1/batches", json={"kind": "manual", "urls": [
+        "https://known.example/path", "https://brand-new.example/atlas",
+    ]})
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["id"]
+    with backend.db.connect() as db:
+        ids = {row[0] for row in db.execute("SELECT source_id FROM batch_sources WHERE batch_id=?", (batch_id,))}
+        new = db.execute("SELECT id,name,access_policy FROM sources WHERE url=?", ("https://brand-new.example/atlas",)).fetchone()
+    assert new["name"] == "brand-new.example/atlas" and new["access_policy"] == "auto"
+    assert ids == {"known-src", new["id"]}
+    only_ids = client.post("/api/v1/batches", json={"kind": "manual", "source_ids": ["known-src"]})
+    assert only_ids.status_code == 202, only_ids.text
+    assert client.post("/api/v1/batches", json={"kind": "manual", "urls": ["not a url"]}).status_code == 422
+    assert client.post("/api/v1/batches", json={"kind": "manual"}).status_code == 422
+
+
+def test_pasted_gallery_or_active_url_creates_no_batch(isolated_collector_db, monkeypatch):
+    monkeypatch.setattr(backend.config, "_public_profile", lambda _: {"configured": True})
+    now = backend.db.now()
+    url = "https://gallery.example/item"
+    active_url = "https://busy.example/page"
+    with backend.db.connect() as db:
+        db.execute("INSERT INTO sources(id,name,url,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   ("gallery-src", "图库", url, now, now))
+        db.execute("INSERT INTO sources(id,name,url,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   ("busy-src", "进行中", active_url, now, now))
+        db.execute("INSERT INTO gallery_sources(source_id,canonical_url,state) VALUES(?,?,'validated')", ("gallery-src", url))
+        db.execute("INSERT INTO gallery_aliases(url,source_id) VALUES(?,?)", (url, "gallery-src"))
+        db.execute("INSERT INTO batches(id,name,created_at) VALUES('busy-batch','进行中',?)", (now,))
+        db.execute("""INSERT INTO batch_sources(id,batch_id,source_id,status,updated_at)
+            VALUES('busy-row','busy-batch','busy-src','queued',?)""", (now,))
+        before = db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+    refused = client.post("/api/v1/batches", json={"kind": "manual", "urls": [url, "https://other-new.example/a"]})
+    assert refused.status_code == 409, refused.text
+    assert url in refused.json()["detail"] and "续采" in refused.json()["detail"]
+    busy = client.post("/api/v1/batches", json={"kind": "manual", "urls": [active_url]})
+    assert busy.status_code == 409, busy.text
+    assert active_url in busy.json()["detail"]
+    with backend.db.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == before
+        assert db.execute("SELECT 1 FROM sources WHERE url='https://other-new.example/a'").fetchone() is None
+
+
+def test_batch_retry_continues_a_registered_gallery_in_the_same_batch(isolated_collector_db):
+    now = backend.db.now()
+    url = "https://bioart.example/"
+    alias_url = "https://openi.example/"
+    with backend.db.connect() as db:
+        db.execute("INSERT INTO sources(id,name,url,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   ("ready-src", "已有图库", url, now, now))
+        db.execute("INSERT INTO sources(id,name,url,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   ("owner-src", "已有图库二", alias_url, now, now))
+        db.execute("INSERT INTO sources(id,name,url,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   ("alias-src", "旧清单名", alias_url + "old", now, now))
+        db.execute("UPDATE sources SET url=? WHERE id='alias-src'", (alias_url,))
+        db.execute("INSERT INTO gallery_sources(source_id,canonical_url,state,adapter_version) VALUES(?,?,'ready',1)",
+                   ("ready-src", url))
+        db.execute("INSERT INTO gallery_sources(source_id,canonical_url,state,adapter_version) VALUES(?,?,'ready',1)",
+                   ("owner-src", alias_url))
+        db.execute("INSERT INTO gallery_aliases(url,source_id) VALUES(?,?)", (url, "ready-src"))
+        db.execute("INSERT INTO gallery_aliases(url,source_id) VALUES(?,?)", (alias_url, "owner-src"))
+        db.execute("""INSERT INTO gallery_sources(source_id,canonical_url,state,detail)
+            VALUES(?,?,'alias','规范入口与已登记图库一致')""", ("alias-src", alias_url))
+        db.execute("INSERT INTO batches(id,name,created_at,status) VALUES('retry-ready','手选',?,'completed_with_errors')", (now,))
+        db.execute("INSERT INTO batches(id,name,created_at,status) VALUES('retry-alias','手选旧名',?,'completed_with_errors')", (now,))
+        db.execute("""INSERT INTO batch_sources(id,batch_id,source_id,status,error,updated_at)
+            VALUES('row-ready','retry-ready','ready-src','failed','上次失败',?)""", (now,))
+        db.execute("""INSERT INTO batch_sources(id,batch_id,source_id,status,error,updated_at)
+            VALUES('row-alias','retry-alias','alias-src','failed','网址无效',?)""", (now,))
+        before = db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+    ready = client.post("/api/v1/batches/retry-ready/sources/ready-src/retry")
+    assert ready.status_code == 202, ready.text
+    alias = client.post("/api/v1/batches/retry-alias/sources/alias-src/retry")
+    assert alias.status_code == 202, alias.text
+    with backend.db.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == before
+        ready_row = db.execute("SELECT source_id,status FROM batch_sources WHERE batch_id='retry-ready'").fetchone()
+        alias_row = db.execute("SELECT source_id,status FROM batch_sources WHERE batch_id='retry-alias'").fetchone()
+        kinds = [row[0] for row in db.execute(
+            "SELECT kind FROM jobs WHERE batch_id IN ('retry-ready','retry-alias') AND status='queued' ORDER BY batch_id")]
+    assert ready_row["source_id"] == "ready-src" and ready_row["status"] == "queued"
+    assert alias_row["source_id"] == "owner-src" and alias_row["status"] == "queued"
+    assert kinds == ["gallery_source", "gallery_source"]
