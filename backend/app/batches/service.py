@@ -240,7 +240,9 @@ def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset:
         rows=db.execute("""SELECT bs.*,s.name,s.url,s.license FROM batch_sources bs JOIN sources s ON s.id=bs.source_id
             WHERE bs.batch_id=? ORDER BY s.name,bs.source_id LIMIT 100 OFFSET ?""", (batch_id,max(0, source_offset))).fetchall()
         discovery_detail = gallery_store.batch_details(db, batch_id, candidate_offset)
-        events=db.execute("SELECT * FROM batch_events WHERE batch_id=? ORDER BY id DESC LIMIT 200",(batch_id,)).fetchall()
+        events=db.execute("""SELECT e.*, s.name AS source_name FROM batch_events e
+            LEFT JOIN sources s ON s.id=e.source_id
+            WHERE e.batch_id=? ORDER BY e.id DESC LIMIT 200""",(batch_id,)).fetchall()
         counts = dict(db.execute(f"""SELECT {constants.VISION_STATE} AS state,COUNT(*) FROM records r
             JOIN record_vision v ON v.record_id=r.id WHERE r.batch_id=? AND v.automatic=1 GROUP BY state""", (batch_id,)))
         counts.pop("not_applicable", None)

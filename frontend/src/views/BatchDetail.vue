@@ -42,6 +42,57 @@ const showVision = computed(() => {
   const item = vision.value;
   return Boolean(item && (Object.keys(item.counts).length || item.job || item.legacy_recheck_count));
 });
+const stageLabels: Record<string, string> = {
+  search: "搜索", dispatch: "调度", validation: "验证", collect: "采集", complete: "完成", vision: "识别",
+  adapter: "适配", adapt: "适配", retry: "重试", cancel: "取消", resume: "恢复", failed: "失败",
+};
+const eventFilter = ref<"all" | "alert" | "active">("all");
+const showEarlierEvents = ref(false);
+const eventDetailOpen = ref<Record<string, boolean>>({});
+const eventPreview = 40;
+const alertStatuses = new Set(["failed", "warning", "partial"]);
+const activeStatuses = new Set(["running", "queued"]);
+function eventAlert(status: unknown) { return alertStatuses.has(String(status)); }
+function eventActive(status: unknown) { return activeStatuses.has(String(status)); }
+const filteredEvents = computed(() => {
+  const events = detail.value?.events || [];
+  if (eventFilter.value === "alert") return events.filter(item => eventAlert(item.status));
+  if (eventFilter.value === "active") return events.filter(item => eventActive(item.status));
+  return events;
+});
+const visibleEvents = computed(() => showEarlierEvents.value ? filteredEvents.value : filteredEvents.value.slice(0, eventPreview));
+const hiddenEventCount = computed(() => Math.max(0, filteredEvents.value.length - visibleEvents.value.length));
+const eventCounts = computed(() => {
+  const events = detail.value?.events || [];
+  return { all: events.length, alert: events.filter(item => eventAlert(item.status)).length, active: events.filter(item => eventActive(item.status)).length };
+});
+const latestRunningId = computed(() => String((detail.value?.events || []).find(item => item.status === "running")?.id || ""));
+function stageLabel(stage: unknown) { const key = String(stage || ""); return stageLabels[key] || key; }
+function sourceName(item: Data) {
+  const named = String(item.source_name || "").trim();
+  if (named) return named;
+  const match = (detail.value?.sources || []).find(row => row.source_id === item.source_id);
+  return String(match?.name || "").trim();
+}
+function eventRail(status: unknown) { return statusType[String(status)] || "info"; }
+function eventTime(value?: string) {
+  if (!value) return "—";
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return date(value);
+  const sameDay = parsed.toDateString() === new Date().toDateString();
+  return parsed.toLocaleString("zh-CN", sameDay
+    ? { hour: "2-digit", minute: "2-digit", hour12: false }
+    : { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+function detailOpen(item: Data) {
+  const id = String(item.id);
+  return id in eventDetailOpen.value ? eventDetailOpen.value[id] : eventAlert(item.status);
+}
+function toggleDetail(item: Data) {
+  if (!String(item.detail || "").trim()) return;
+  const id = String(item.id);
+  eventDetailOpen.value = { ...eventDetailOpen.value, [id]: !detailOpen(item) };
+}
 
 function sourceHref(value: unknown) {
   const match = String(value || "").trim().match(/https?:\/\/[^\s，,、；;）)】]+/i);
@@ -214,7 +265,12 @@ async function exportBatch() {
     a.href = url; a.download = `dataset-${batchId.value.slice(0, 8)}.zip`; a.click(); URL.revokeObjectURL(url);
   } catch (e) { ElMessage.error((e as Error).message); }
 }
-watch(batchId, () => { taskPage.value = 1; candidatePage.value = 1; selectedIds.value = []; start(); }, { immediate: true });
+watch(batchId, () => {
+  taskPage.value = 1; candidatePage.value = 1; selectedIds.value = [];
+  eventFilter.value = "all"; showEarlierEvents.value = false; eventDetailOpen.value = {};
+  start();
+}, { immediate: true });
+watch(eventFilter, () => { showEarlierEvents.value = false; });
 onUnmounted(() => { stop(); requestId++; });
 </script>
 <template>
@@ -295,14 +351,30 @@ onUnmounted(() => { stop(); requestId++; });
       </el-table>
       <p v-if="visionFailed > vision.failures.length" class="muted">按文件名显示前 {{ vision.failures.length }} 条，共 {{ visionFailed }} 条失败记录。</p>
     </section>
-    <section v-if="detail.events.length" class="panel">
-      <div class="section-heading"><div><h2>执行事件</h2><p>按时间倒序显示本批次的阶段记录。</p></div></div>
-      <el-timeline>
-        <el-timeline-item v-for="item in detail.events" :key="item.id" :timestamp="date(item.created_at)" :type="item.status === 'failed' ? 'danger' : item.status === 'succeeded' ? 'success' : 'primary'">
-          <div class="event-line"><b>{{ item.stage }}</b><el-tag size="small" :type="statusType[item.status] || 'info'">{{ statusText[item.status] || item.status }}</el-tag></div>
-          <p>{{ item.detail }}</p>
-        </el-timeline-item>
-      </el-timeline>
+    <section v-if="detail.events.length" class="panel" aria-label="执行事件">
+      <div class="section-heading event-heading">
+        <div><h2>执行事件</h2><p>按时间倒序。失败和提示默认展开。</p></div>
+        <div class="event-filters" role="group" aria-label="筛选执行事件">
+          <button type="button" :class="{ selected: eventFilter === 'all' }" :aria-pressed="eventFilter === 'all'" @click="eventFilter = 'all'">全部 {{ eventCounts.all }}</button>
+          <button type="button" :class="{ selected: eventFilter === 'alert' }" :aria-pressed="eventFilter === 'alert'" @click="eventFilter = 'alert'">异常 {{ eventCounts.alert }}</button>
+          <button type="button" :class="{ selected: eventFilter === 'active' }" :aria-pressed="eventFilter === 'active'" @click="eventFilter = 'active'">进行中 {{ eventCounts.active }}</button>
+        </div>
+      </div>
+      <p v-if="!filteredEvents.length" class="event-empty">没有符合筛选的事件。</p>
+      <div v-else class="event-feed">
+        <article v-for="item in visibleEvents" :key="item.id" class="event-row" :class="[`rail-${eventRail(item.status)}`, { pulse: String(item.id) === latestRunningId }]">
+          <button type="button" class="event-main" :class="{ static: !String(item.detail || '').trim() }" :aria-expanded="String(item.detail || '').trim() ? detailOpen(item) : undefined" @click="toggleDetail(item)">
+            <span class="event-head">
+              <b v-if="stageLabel(item.stage) !== (statusText[item.status] || item.status)">{{ stageLabel(item.stage) }}</b>
+              <el-tag size="small" :type="eventRail(item.status)">{{ statusText[item.status] || item.status }}</el-tag>
+              <span v-if="sourceName(item)" class="event-source" :title="sourceName(item)">{{ sourceName(item) }}</span>
+            </span>
+            <time :datetime="item.created_at" :title="date(item.created_at)">{{ eventTime(item.created_at) }}</time>
+            <span v-if="String(item.detail || '').trim()" class="event-detail" :class="{ clamped: !detailOpen(item) }">{{ item.detail }}</span>
+          </button>
+        </article>
+      </div>
+      <button v-if="hiddenEventCount" type="button" class="text-link event-more" @click="showEarlierEvents = true">展开更早的记录（{{ hiddenEventCount }}）</button>
     </section>
   </template>
   <el-dialog v-model="resumeOpen" title="恢复批次" width="min(480px, calc(100vw - 32px))" align-center>
@@ -333,6 +405,41 @@ onUnmounted(() => { stop(); requestId++; });
 .vision-cards span { display: block; color: var(--el-text-color-secondary); font-size: 12px; }
 .vision-cards b { display: block; margin-top: 4px; font-size: 20px; font-variant-numeric: tabular-nums; }
 .vision-progress { display: grid; gap: 8px; margin-bottom: 12px; }
-.event-line { display: flex; align-items: center; gap: 8px; }
+.event-heading { align-items: flex-start; flex-wrap: wrap; }
+.event-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.event-filters button { border: 1px solid #e1eaf3; background: #fff; color: #526b80; border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
+.event-filters button.selected { background: #edf6ff; border-color: #c6dff8; color: #398be0; }
+.event-feed { max-height: 520px; overflow: auto; }
+.event-empty { margin: 0; font-size: 12px; color: #8397ab; }
+.event-row { border-left: 3px solid #c9d4de; }
+.event-row + .event-row { border-top: 1px solid #f0f4f8; }
+.event-row.rail-success { border-left-color: #40a583; }
+.event-row.rail-danger { border-left-color: #d66b72; }
+.event-row.rail-warning { border-left-color: #e6a23c; }
+.event-row.rail-primary { border-left-color: #438fe1; }
+.event-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; row-gap: 2px; width: 100%; padding: 11px 2px 11px 12px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.event-main.static { cursor: default; }
+.event-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.event-head b { flex-shrink: 0; font-size: 13px; font-weight: 600; color: #203950; }
+.event-source { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8397ab; font-size: 12px; }
+.event-main time { padding-top: 2px; font-size: 11px; color: #94a5b6; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.event-detail { display: block; grid-column: 1 / -1; margin: 2px 0 0; font-size: 12px; line-height: 1.7; color: #526b80; word-break: break-word; }
+.event-detail.clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.event-more { margin-top: 12px; background: none; border: 0; padding: 0; cursor: pointer; }
+.event-row.pulse { animation: event-pulse 1.6s ease-in-out infinite; }
+@keyframes event-pulse { 0%, 100% { border-left-color: #438fe1; } 50% { border-left-color: #c6dff8; } }
+@keyframes event-pulse-dark { 0%, 100% { border-left-color: #77b7f5; } 50% { border-left-color: #426b92; } }
+@media (prefers-reduced-motion: reduce) { .event-row.pulse { animation: none; } }
+html.dark .event-filters button { background: #182738; border-color: #34485e; color: #a9bfd3; }
+html.dark .event-filters button.selected { background: #1a3046; border-color: #426b92; color: #9bcfff; }
+html.dark .event-row + .event-row { border-top-color: #30465c; }
+html.dark .event-row.rail-success { border-left-color: #61bc9b; }
+html.dark .event-row.rail-danger { border-left-color: #ed8990; }
+html.dark .event-row.rail-warning { border-left-color: #e0b15a; }
+html.dark .event-row.rail-primary { border-left-color: #77b7f5; }
+html.dark .event-row.rail-info { border-left-color: #4d6478; }
+html.dark .event-head b { color: #d7e6f5; }
+html.dark .event-detail { color: #a9bfd3; }
+html.dark .event-row.pulse { animation-name: event-pulse-dark; }
 @media (max-width: 800px) { .summary-grid { grid-template-columns: 1fr; } }
 </style>

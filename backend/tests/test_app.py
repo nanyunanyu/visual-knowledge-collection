@@ -496,6 +496,7 @@ def test_deleted_sources_leave_catalog_and_preserve_batch_history():
     assert history["sources"][0]["name"] == "Removed placeholder"
     assert history["sources"][0]["status"] == "failed"
     assert history["events"][0]["detail"] == "No entry"
+    assert history["events"][0]["source_name"] == "Removed placeholder"
     with patch.object(backend.config, "_public_profile", return_value={"configured":True}), patch.object(backend.workers.threading, "Thread") as thread:
         created = client.post("/api/batches/from-sources", json={"source_ids":[source_id]})
         assert created.status_code == 422
@@ -1105,6 +1106,7 @@ def test_dispatch_enqueues_each_selected_source_once_in_planned_order(monkeypatc
     assert [(event["stage"], event["status"]) for event in events] == [
         ("dispatch", "succeeded"), ("dispatch", "running"),
     ]
+    assert all(event["source_name"] is None for event in events)
 
 
 @pytest.mark.parametrize("initial_bytes", [250 * 1024 * 1024 - 1, 250 * 1024 * 1024])
