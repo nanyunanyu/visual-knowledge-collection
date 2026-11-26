@@ -193,6 +193,107 @@ def test_responses_authoring_fallback_runs_multi_turn_tool_calls(isolated_collec
     assert state["probe_calls"] == 1
 
 
+def test_codex_authoring_zero_probe_calls_falls_back_to_responses(isolated_collector_db, monkeypatch):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setenv("AGENT_API_KEY", "agent-key")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-model")
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/local/bin/codex")
+    monkeypatch.setattr(sandbox, "probe_http", lambda url, **kwargs: {"url": url, "status": 200, "html_digest": "<div>gallery</div>"})
+
+    def fake_codex_run(command, *, input, text, capture_output, timeout, env, cwd):
+        answer_path = Path(command[command.index("--output-last-message") + 1])
+        answer_path.write_text(
+            json.dumps({
+                "status": "manual",
+                "strategy_summary": "",
+                "script_code": "",
+                "media_hosts": [],
+                "notes": "failed to spawn code-mode host (/usr/local/bin/codex-code-mode-host: No such file or directory)",
+            }),
+            encoding="utf-8",
+        )
+        return CompletedProcess(command, 0, stdout="", stderr="")
+
+    calls = []
+
+    def fake_provider(url, api_key, action, body, *, timeout):
+        calls.append(body)
+        if len(calls) == 1:
+            return {
+                "status": "completed",
+                "output": [{"type": "function_call", "call_id": "call-1", "name": "probe_http", "arguments": json.dumps({"url": "https://bioart.example/"})}],
+            }
+        return {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps({
+                "status": "ready",
+                "strategy_summary": "直连兜底探测成功",
+                "script_code": "def collect(ctx):\n    yield {'event': 'done', 'next_cursor': '', 'exhausted': True}\n",
+                "media_hosts": ["bioart.example"],
+                "notes": "",
+            })}]}],
+        }
+
+    monkeypatch.setattr(backend.infrastructure.agent.subprocess, "run", fake_codex_run)
+    monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", fake_provider)
+
+    answer, state = backend.infrastructure.agent.run_authoring_agent(
+        "probe",
+        "sub-model",
+        entry_url="https://bioart.example/",
+    )
+    assert len(calls) == 2
+    assert answer["status"] == "ready"
+    assert state["probe_calls"] == 1
+
+
+def test_codex_authoring_returns_directly_when_probes_ran(isolated_collector_db, monkeypatch):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setenv("AGENT_API_KEY", "agent-key")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-model")
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/local/bin/codex")
+
+    def fake_codex_run(command, *, input, text, capture_output, timeout, env, cwd):
+        assert timeout is None
+        assert 'mcp_servers.webprobe.default_tools_approval_mode="approve"' in command
+        state_path = Path(cwd) / "probe_state.json"
+        state_path.write_text(json.dumps({"probe_calls": 2, "test_calls": 1}), encoding="utf-8")
+        answer_path = Path(command[command.index("--output-last-message") + 1])
+        answer_path.write_text(
+            json.dumps({
+                "status": "ready",
+                "strategy_summary": "Codex MCP 探测成功",
+                "script_code": "def collect(ctx):\n    yield {'event': 'done', 'next_cursor': '', 'exhausted': True}\n",
+                "media_hosts": ["bioart.example"],
+                "notes": "",
+            }),
+            encoding="utf-8",
+        )
+        return CompletedProcess(command, 0, stdout="", stderr="")
+
+    def fail_provider(*_args, **_kwargs):
+        raise AssertionError("Should not invoke Responses fallback when Codex completed probes")
+
+    monkeypatch.setattr(backend.infrastructure.agent.subprocess, "run", fake_codex_run)
+    monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", fail_provider)
+
+    answer, state = backend.infrastructure.agent.run_authoring_agent(
+        "probe",
+        "sub-model",
+        entry_url="https://bioart.example/",
+    )
+    assert answer["status"] == "ready"
+    assert state["probe_calls"] == 2
+
+
+def test_backend_dockerfile_installs_codex_code_mode_host():
+    dockerfile = (ROOT / "deploy" / "backend.Dockerfile").read_text(encoding="utf-8")
+    assert "codex-package.json" in dockerfile
+    assert "codex-code-mode-host" in dockerfile
+
+
 def test_unified_script_pipeline_covers_manual_extensionless_images_and_adapter_toggle(isolated_collector_db, collector_vision, monkeypatch):
     monkeypatch.setenv("AGENT_API_KEY", "agent-key")
     monkeypatch.setenv("AGENT_MAIN_MODEL", "main-model")
@@ -302,3 +403,143 @@ def collect(ctx):
     assert len(author_calls) == 2
     assert client.get(f"/api/v1/batches/{reval.json()['id']}/sources").json()["sources"][0]["collected_count"] == 1
     assert len(client.get(f"/api/v1/sources/{source_id}/adapter").json()["versions"]) == 2
+
+
+def test_chunked_script_collection_prefetches_signed_urls_and_skips_inclusive_overlap(
+    isolated_collector_db, collector_vision, monkeypatch
+):
+    """Short-lived signed URLs must be prefetched per small page slice before slow vision expires them."""
+    monkeypatch.setenv("AGENT_API_KEY", "agent-key")
+    monkeypatch.setenv("AGENT_MAIN_MODEL", "main-model")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-model")
+
+    entry = "https://signed.example/gallery"
+    page_urls = [entry, "https://signed.example/p1", "https://signed.example/p2", "https://signed.example/p3"]
+    blobs = {
+        "p1-0": _solid_png_bytes(color=(10, 10, 10)),
+        "p1-1": _solid_png_bytes(color=(20, 20, 20)),
+        "p2-0": _solid_png_bytes(color=(30, 30, 30)),
+        "p3-0": _solid_png_bytes(color=(40, 40, 40)),
+    }
+    page_items = {
+        "https://signed.example/p1": ["p1-0", "p1-1"],
+        "https://signed.example/p2": ["p2-0"],
+        "https://signed.example/p3": ["p3-0"],
+    }
+
+    # Track active token generation; simulating slow vision expiring URLs if fetched after screening starts.
+    state = {"gen": 0, "vision_calls": 0, "fetch_calls": [], "script_calls": []}
+
+    def fake_run_script(_code, *, entry_url, cursor="", max_pages=2, max_items=0, mode="collect", **_kwargs):
+        state["gen"] += 1
+        gen = state["gen"]
+        state["script_calls"].append((mode, cursor, max_pages))
+        if mode == "trial":
+            return {
+                "ok": True,
+                "timed_out": False,
+                "returncode": 0,
+                "events": [
+                    {"event": "page", "url": "https://signed.example/p1", "cursor": "https://signed.example/p1"},
+                    {"event": "item", "image_url": f"https://signed.example/img/p1-0?tok={gen}", "page_url": "https://signed.example/p1"},
+                    {"event": "done", "next_cursor": "https://signed.example/p1", "exhausted": False},
+                ],
+                "item_count": 1,
+                "page_count": 1,
+                "errors": [],
+                "gates": [],
+                "done": {"event": "done", "next_cursor": "https://signed.example/p1", "exhausted": False},
+                "trial_checks": [],
+                "stdout": "",
+                "stderr": "",
+            }
+        # Inclusive resume cursor (like BlueLink v1): starts at cursor page itself.
+        start_idx = page_urls.index(cursor) if cursor in page_urls else 0
+        window = page_urls[start_idx : start_idx + (max_pages or len(page_urls))]
+        events = []
+        for p in window:
+            for key in page_items.get(p, []):
+                events.append({
+                    "event": "item",
+                    "image_url": f"https://signed.example/img/{key}?tok={gen}",
+                    "page_url": p,
+                    "stable_id": f"{key}-{gen}",
+                })
+            events.append({"event": "page", "url": p, "cursor": p})
+        exhausted = (start_idx + len(window)) >= len(page_urls)
+        done = {"event": "done", "next_cursor": window[-1] if window else cursor, "exhausted": exhausted}
+        events.append(done)
+        return {
+            "ok": True,
+            "timed_out": False,
+            "returncode": 0,
+            "events": events,
+            "item_count": sum(1 for e in events if e["event"] == "item"),
+            "page_count": len(window),
+            "errors": [],
+            "gates": [],
+            "done": done,
+            "trial_checks": [],
+            "stdout": "",
+            "stderr": "",
+        }
+
+    vision_at_slice_start = {}
+
+    def fake_fetch_media(url, **_kwargs):
+        state["fetch_calls"].append(url)
+        key = url.split("/img/")[1].split("?")[0]
+        tok = int(url.split("tok=")[1])
+        # Expire any URL if vision already ran after this slice's token was issued!
+        if state["vision_calls"] > vision_at_slice_start.get(tok, 0):
+            raise ValueError("沙箱服务失败（HTTP 502）：Client error '403 Forbidden'")
+        return blobs[key], "image/png", url
+
+    orig_screen = backend.vision.service._screen_image
+
+    def wrapped_screen(*args, **kwargs):
+        state["vision_calls"] += 1
+        return orig_screen(*args, **kwargs)
+
+    def wrapped_run_script(*args, **kwargs):
+        res = fake_run_script(*args, **kwargs)
+        vision_at_slice_start[state["gen"]] = state["vision_calls"]
+        return res
+
+    def fake_author(prompt, model, *, entry_url, credentials=None, timeout_seconds=None):
+        return (
+            {
+                "status": "ready",
+                "strategy_summary": "分片签名图库",
+                "script_code": "def collect(ctx):\n    yield {'event': 'done', 'next_cursor': '', 'exhausted': True}\n",
+                "media_hosts": ["signed.example"],
+                "notes": "",
+            },
+            {"probe_calls": 1, "test_calls": 1},
+        )
+
+    monkeypatch.setattr(backend.infrastructure.fetch.socket, "getaddrinfo", lambda host, port, **_kw: [(0, 0, 0, "", ("93.184.216.34", port or 443))])
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", fake_author)
+    monkeypatch.setattr(sandbox, "probe_http", lambda target, **kw: {"url": target, "final_url": target, "status": 200, "content_type": "text/html", "links": [], "html_digest": ""})
+    monkeypatch.setattr(sandbox, "run_script", wrapped_run_script)
+    monkeypatch.setattr(sandbox, "fetch_media", fake_fetch_media)
+    monkeypatch.setattr(backend.vision.service, "_screen_image", wrapped_screen)
+    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *a, **kw: {"source_order": [], "summary": "ok"})
+
+    created = client.post("/api/v1/batches", json={"kind": "manual", "urls": [entry]})
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["id"]
+    with backend.db.connect() as db:
+        source_id = db.execute("SELECT source_id FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0]
+    manual._source_task(batch_id, source_id)
+
+    detail = client.get(f"/api/v1/batches/{batch_id}/sources").json()
+    assert detail["status"] == "completed", detail
+    assert detail["sources"][0]["collected_count"] == 4
+    assert detail["sources"][0]["duplicate_count"] == 0
+    # Collect phase fetched each of the 4 images exactly once across 3 slices with zero inclusive-cursor re-downloads.
+    collect_fetches = [u for u in state["fetch_calls"] if "tok=1" not in u]
+    assert len(collect_fetches) == 4
+    collect_calls = [c for c in state["script_calls"] if c[0] == "collect"]
+    assert len(collect_calls) == 3
+    assert all(max_p == gallery_engine.SCRIPT_SLICE_MAX_PAGES for _, _, max_p in collect_calls)

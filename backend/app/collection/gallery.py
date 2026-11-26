@@ -43,6 +43,10 @@ SAMPLE_LIMIT = 5
 PASS_COUNT = 3
 INTERVAL_SECONDS = 1
 MAX_GALLERY_PAGES_PER_RUN = 120
+SCRIPT_SLICE_MAX_PAGES = 2
+SCRIPT_PREFETCH_MAX_ITEMS = 60
+SCRIPT_PREFETCH_MAX_BYTES = 48 * constants.MIB
+SCRIPT_DENIED_BURST_LIMIT = 5
 JSON_TYPES = {"application/json", "application/ld+json", "text/json"}
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 XML_TYPES = {"application/xml", "text/xml"}
@@ -707,6 +711,119 @@ def _script_description(item: dict[str, Any], default: str) -> str:
     return text[:9000]
 
 
+def _script_item_keys(item: dict[str, Any]) -> tuple[str, set[str]]:
+    raw_url = str(item.get("image_url") or item.get("source_url") or "").strip()
+    page_url = str(item.get("page_url") or "").strip()
+    source_url = raw_url or page_url
+    stable_id = str(item.get("stable_id") or "").strip()[:300]
+    keys: set[str] = set()
+    if source_url:
+        try:
+            keys.add(url_key(source_url))
+        except ValueError:
+            keys.add(f"raw:{source_url[:300]}")
+    if stable_id:
+        keys.add(f"id:script:{stable_id}")
+    return source_url, keys
+
+
+def _is_denied_error(exc: Exception) -> bool:
+    message = str(exc)
+    return "HTTP 401" in message or "HTTP 403" in message or "401" in message or "403" in message
+
+
+def _fetch_script_media(
+    session: PublicSession,
+    source_url: str,
+    *,
+    headers: dict[str, str],
+    cookies: str,
+    max_bytes: int,
+) -> tuple[bytes, str, str]:
+    for attempt in range(3):
+        try:
+            return sandbox.fetch_media(
+                source_url,
+                headers=headers,
+                cookies=cookies,
+                max_bytes=max_bytes,
+            )
+        except Exception as fetch_exc:
+            if attempt == 2 or not fetch.is_transient_error(fetch_exc):
+                raise
+            if not session.stop.wait(0.2 * (attempt + 1)):
+                session.check_running()
+    raise ValueError("媒体下载失败")
+
+
+def _prefetch_slice_media(
+    session: PublicSession,
+    source_id: str,
+    items: list[dict[str, Any]],
+    *,
+    image_limit: int,
+    creds_headers: dict[str, str],
+    creds_cookies: str,
+    skip_pages: set[str],
+    max_items: int,
+    count_cached: bool = False,
+) -> dict[str, tuple[str, Any]]:
+    """Download fresh media bytes for a script slice before slow vision screening expires signed URLs."""
+    prefetched: dict[str, tuple[str, Any]] = {}
+    if max_items <= 0:
+        return prefetched
+    total_bytes = 0
+    budget_used = 0
+    consecutive_denied = 0
+    for item in items:
+        if budget_used >= max_items or total_bytes >= SCRIPT_PREFETCH_MAX_BYTES:
+            break
+        page_url = str(item.get("page_url") or "").strip()
+        if page_url and page_url in skip_pages:
+            continue
+        source_url, keys = _script_item_keys(item)
+        if not source_url and not item.get("artifact_b64"):
+            continue
+        if keys:
+            with storage.connect() as db:
+                already_seen = any(
+                    db.execute("SELECT 1 FROM gallery_seen WHERE source_id=? AND item_key=?", (source_id, key)).fetchone()
+                    for key in keys
+                )
+            if already_seen:
+                continue
+        if item.get("artifact_b64") or source_url in session.trial_blobs:
+            if count_cached:
+                budget_used += 1
+            continue
+        if source_url in prefetched:
+            continue
+        session.check_running()
+        item_headers = item.get("request_headers") if isinstance(item.get("request_headers"), dict) else {}
+        try:
+            blob, mime, resolved = _fetch_script_media(
+                session,
+                source_url,
+                headers={**creds_headers, **item_headers},
+                cookies=creds_cookies,
+                max_bytes=image_limit,
+            )
+            prefetched[source_url] = ("ok", (blob, mime, resolved))
+            total_bytes += len(blob)
+            budget_used += 1
+            consecutive_denied = 0
+        except Exception as exc:
+            prefetched[source_url] = ("err", exc)
+            budget_used += 1
+            if _is_denied_error(exc):
+                consecutive_denied += 1
+                if consecutive_denied >= SCRIPT_DENIED_BURST_LIMIT:
+                    break
+            else:
+                consecutive_denied = 0
+    return prefetched
+
+
 def _collect_script_item(
     session: PublicSession,
     source: storage.Row,
@@ -721,26 +838,16 @@ def _collect_script_item(
     kind: str,
     creds_headers: dict[str, str],
     creds_cookies: str,
+    prefetched: dict[str, tuple[str, Any]] | None = None,
 ) -> str:
     """Download, screen, and persist one item yielded by a standalone collection script."""
     batch_id, source_id = session.batch_id, source["id"]
     policy = options["policy"]
     image_limit = options["max_image_mib"] * constants.MIB
     dimensions = _resolution(options)
-    raw_url = str(item.get("image_url") or item.get("source_url") or "").strip()
-    page_url = str(item.get("page_url") or "").strip()
-    source_url = raw_url or page_url
+    source_url, keys = _script_item_keys(item)
     if not source_url and not item.get("artifact_b64"):
         return "unsuitable"
-    stable_id = str(item.get("stable_id") or "").strip()[:300]
-    keys: set[str] = set()
-    if source_url:
-        try:
-            keys.add(url_key(source_url))
-        except ValueError:
-            keys.add(f"raw:{source_url[:300]}")
-    if stable_id:
-        keys.add(f"id:script:{stable_id}")
     if keys:
         with storage.connect() as db:
             already_seen = any(
@@ -753,6 +860,7 @@ def _collect_script_item(
 
     try:
         cached = session.trial_blobs.get(source_url)
+        prefetched_entry = prefetched.pop(source_url, None) if prefetched else None
         digest = quality = note = ""
         if cached is not None:
             if len(cached) == 6:
@@ -763,22 +871,20 @@ def _collect_script_item(
             blob = base64.b64decode(item["artifact_b64"])
             mime = "image/png" if blob.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
             resolved = source_url or f"{source['url']}#item-{pos + 1}"
+        elif prefetched_entry is not None:
+            status_tag, payload = prefetched_entry
+            if status_tag == "err":
+                raise payload
+            blob, mime, resolved = payload
         else:
             item_headers = item.get("request_headers") if isinstance(item.get("request_headers"), dict) else {}
-            for attempt in range(3):
-                try:
-                    blob, mime, resolved = sandbox.fetch_media(
-                        source_url,
-                        headers={**creds_headers, **item_headers},
-                        cookies=creds_cookies,
-                        max_bytes=image_limit,
-                    )
-                    break
-                except Exception as fetch_exc:
-                    if attempt == 2 or not fetch.is_transient_error(fetch_exc):
-                        raise
-                    if not session.stop.wait(0.2 * (attempt + 1)):
-                        session.check_running()
+            blob, mime, resolved = _fetch_script_media(
+                session,
+                source_url,
+                headers={**creds_headers, **item_headers},
+                cookies=creds_cookies,
+                max_bytes=image_limit,
+            )
         if mime not in IMAGE_TYPES:
             if keys:
                 _mark_seen(source_id, keys)
@@ -914,127 +1020,242 @@ def _collect_script_gallery(
     dimensions = _resolution(options)
     creds_headers = credentials.get("headers") if isinstance((credentials or {}).get("headers"), dict) else {}
     creds_cookies = str((credentials or {}).get("cookies") or "")
-    cursor = str(gallery["cursor"] or "")
+    entry_url = str(rule.get("entry_url") or source["url"])
+    slice_cursor = str(gallery["cursor"] or "")
     with storage.connect() as db:
         completed_urls = [row[0] for row in db.execute("SELECT url FROM gallery_scan_pages WHERE source_id=?", (source_id,))]
+    processed_pages: set[str] = set(completed_urls)
 
     config_store._event(batch_id, source_id, "collect", "running", f"使用脚本适配器 v{version}", source_status="running")
-    run = sandbox.run_script(
-        script_code,
-        entry_url=str(rule.get("entry_url") or source["url"]),
-        cursor=cursor,
-        max_pages=MAX_GALLERY_PAGES_PER_RUN,
-        max_items=0,
-        mode="collect",
-        max_image_bytes=image_limit,
-        headers=creds_headers,
-        cookies=creds_cookies,
-        completed_urls=completed_urls,
-        timeout_seconds=360,
-        verify_trial_samples=False,
-    )
-    events = run.get("events") or []
-    items = [ev for ev in events if ev.get("event") == "item"]
-    pages = [ev for ev in events if ev.get("event") == "page"]
-    errors = run.get("errors") or []
-    gates = run.get("gates") or []
-    done = run.get("done")
-
-    if gates:
-        gate = gates[0]
-        raise AdapterChanged(f"来源触发访问限制（{gate.get('reason') or 'gate'}）：{gate.get('message') or '需要登录、验证码或付费'}")
-    if not items and (not run.get("ok") or errors):
-        detail = errors[0].get("message") if errors else (run.get("stderr") or "").strip()[:300]
-        raise AdapterChanged(f"采集脚本运行失败：{detail or '未提取到图片条目'}")
 
     known = unsuitable = below_resolution = unrelated = unavailable = denied = vision_empty = vision_dropped = 0
     target_met = False
     deferred_cursor = ""
     retry_page_urls: set[str] = set()
-    seen_page_urls = [str(ev.get("url") or "").strip() for ev in pages if ev.get("url")]
+    seen_page_urls: list[str] = []
+    seen_page_set: set[str] = set()
+    pages_consumed = 0
+    total_slices = 0
+    max_slices = MAX_GALLERY_PAGES_PER_RUN + 5
+    global_pos = 0
+    next_cursor = ""
+    stop_for_denied = False
 
-    def _page_info_for(ev_idx: int) -> tuple[str, str]:
-        for back in range(ev_idx - 1, -1, -1):
-            if events[back].get("event") == "page":
-                p_url = str(events[back].get("url") or "").strip()
-                p_cursor = str(events[back].get("cursor") or p_url)
-                return p_url, p_cursor
-        return "", cursor
+    def _remaining_batch_target() -> int:
+        with storage.connect() as db:
+            row = db.execute("SELECT target_images FROM batches WHERE id=?", (batch_id,)).fetchone()
+            target = int(row[0] or 0) if row else 0
+            if target <= 0:
+                return 0
+            collected = int(
+                db.execute("SELECT COALESCE(SUM(collected_count),0) FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0]
+                or 0
+            )
+        return max(0, target - collected)
 
-    item_positions = [idx for idx, ev in enumerate(events) if ev.get("event") == "item"]
-    for pos, event_idx in enumerate(item_positions):
-        item = events[event_idx]
+    while pages_consumed < MAX_GALLERY_PAGES_PER_RUN and total_slices < max_slices:
         session.check_running()
         with storage.connect() as db:
             if storage.image_target_reached(db, batch_id):
                 target_met = True
                 break
-        current_page_url, current_page_cursor = _page_info_for(event_idx)
-        outcome = _collect_script_item(
+
+        total_slices += 1
+        slice_pages_limit = min(SCRIPT_SLICE_MAX_PAGES, MAX_GALLERY_PAGES_PER_RUN - pages_consumed)
+        run = sandbox.run_script(
+            script_code,
+            entry_url=entry_url,
+            cursor=slice_cursor,
+            max_pages=slice_pages_limit,
+            max_items=0,
+            mode="collect",
+            max_image_bytes=image_limit,
+            headers=creds_headers,
+            cookies=creds_cookies,
+            completed_urls=list(processed_pages),
+            timeout_seconds=360,
+            verify_trial_samples=False,
+        )
+        events = run.get("events") or []
+        items = [ev for ev in events if ev.get("event") == "item"]
+        pages = [ev for ev in events if ev.get("event") == "page"]
+        errors = run.get("errors") or []
+        gates = run.get("gates") or []
+        done = run.get("done")
+
+        if gates:
+            gate = gates[0]
+            raise AdapterChanged(f"来源触发访问限制（{gate.get('reason') or 'gate'}）：{gate.get('message') or '需要登录、验证码或付费'}")
+        if not items and (not run.get("ok") or errors):
+            if total_slices == 1:
+                detail = errors[0].get("message") if errors else (run.get("stderr") or "").strip()[:300]
+                raise AdapterChanged(f"采集脚本运行失败：{detail or '未提取到图片条目'}")
+            deferred_cursor = deferred_cursor or slice_cursor
+            break
+
+        def _page_info_for(ev_idx: int) -> tuple[str, str]:
+            for back in range(ev_idx - 1, -1, -1):
+                if events[back].get("event") == "page":
+                    p_url = str(events[back].get("url") or "").strip()
+                    p_cursor = str(events[back].get("cursor") or p_url)
+                    return p_url, p_cursor
+            return "", slice_cursor
+
+        slice_page_urls = [str(ev.get("url") or "").strip() for ev in pages if ev.get("url")]
+        for u in slice_page_urls:
+            if u not in seen_page_set:
+                seen_page_set.add(u)
+                seen_page_urls.append(u)
+
+        remaining_target = _remaining_batch_target()
+        prefetch_cap = min(SCRIPT_PREFETCH_MAX_ITEMS, remaining_target) if remaining_target > 0 else SCRIPT_PREFETCH_MAX_ITEMS
+        prefetched = _prefetch_slice_media(
             session,
-            source,
-            item,
-            pos,
-            version,
-            options,
-            settings,
-            context,
-            screened,
-            kind=kind,
+            source_id,
+            items,
+            image_limit=image_limit,
             creds_headers=creds_headers,
             creds_cookies=creds_cookies,
+            skip_pages=processed_pages,
+            max_items=prefetch_cap,
+            count_cached=remaining_target > 0,
         )
-        if outcome == "target_met":
-            target_met = True
-            break
-        if outcome == "known":
-            known += 1
-        elif outcome == "processed":
+
+        slice_retry_pages: set[str] = set()
+        consecutive_denied = 0
+        item_positions = [idx for idx, ev in enumerate(events) if ev.get("event") == "item"]
+        for event_idx in item_positions:
+            item = events[event_idx]
+            item_page_url = str(item.get("page_url") or "").strip()
+            if item_page_url and item_page_url in processed_pages:
+                known += 1
+                continue
+            session.check_running()
             with storage.connect() as db:
                 if storage.image_target_reached(db, batch_id):
                     target_met = True
                     break
-        elif outcome == "unrelated":
-            unrelated += 1
-        elif outcome == "below_resolution":
-            below_resolution += 1
-            unsuitable += 1
-        elif outcome == "denied":
-            denied += 1
-            unavailable += 1
-        elif outcome == "retryable":
-            unavailable += 1
-            if current_page_url:
-                retry_page_urls.add(current_page_url)
-            if current_page_cursor and not deferred_cursor:
-                deferred_cursor = current_page_cursor
-        elif outcome == "unavailable":
-            unavailable += 1
-        elif outcome == "vision_empty":
-            vision_empty += 1
-            if kind != "manual":
+            current_page_url, current_page_cursor = _page_info_for(event_idx)
+            outcome = _collect_script_item(
+                session,
+                source,
+                item,
+                global_pos,
+                version,
+                options,
+                settings,
+                context,
+                screened,
+                kind=kind,
+                creds_headers=creds_headers,
+                creds_cookies=creds_cookies,
+                prefetched=prefetched,
+            )
+            global_pos += 1
+            if outcome == "target_met":
+                target_met = True
+                break
+            if outcome == "denied":
+                denied += 1
+                unavailable += 1
+                consecutive_denied += 1
+                if item_page_url:
+                    slice_retry_pages.add(item_page_url)
+                elif current_page_url:
+                    slice_retry_pages.add(current_page_url)
+                if consecutive_denied >= SCRIPT_DENIED_BURST_LIMIT:
+                    stop_for_denied = True
+                    if not deferred_cursor:
+                        deferred_cursor = slice_cursor
+                    break
+                continue
+            consecutive_denied = 0
+            if outcome == "known":
+                known += 1
+            elif outcome == "processed":
+                with storage.connect() as db:
+                    if storage.image_target_reached(db, batch_id):
+                        target_met = True
+                        break
+            elif outcome == "unrelated":
+                unrelated += 1
+            elif outcome == "below_resolution":
+                below_resolution += 1
+                unsuitable += 1
+            elif outcome == "retryable":
+                unavailable += 1
                 if current_page_url:
                     retry_page_urls.add(current_page_url)
+                    slice_retry_pages.add(current_page_url)
                 if current_page_cursor and not deferred_cursor:
                     deferred_cursor = current_page_cursor
-        elif outcome == "vision_dropped":
-            vision_dropped += 1
-            if kind != "manual":
-                if current_page_url:
-                    retry_page_urls.add(current_page_url)
-                if current_page_cursor and not deferred_cursor:
-                    deferred_cursor = current_page_cursor
-        else:
-            unsuitable += 1
+            elif outcome == "unavailable":
+                unavailable += 1
+            elif outcome == "vision_empty":
+                vision_empty += 1
+                if kind != "manual":
+                    if current_page_url:
+                        retry_page_urls.add(current_page_url)
+                        slice_retry_pages.add(current_page_url)
+                    if current_page_cursor and not deferred_cursor:
+                        deferred_cursor = current_page_cursor
+            elif outcome == "vision_dropped":
+                vision_dropped += 1
+                if kind != "manual":
+                    if current_page_url:
+                        retry_page_urls.add(current_page_url)
+                        slice_retry_pages.add(current_page_url)
+                    if current_page_cursor and not deferred_cursor:
+                        deferred_cursor = current_page_cursor
+            else:
+                unsuitable += 1
 
-    next_cursor = ""
-    if not target_met:
-        if deferred_cursor:
-            next_cursor = deferred_cursor
-        elif done and done.get("exhausted") is False:
-            next_cursor = str(done.get("next_cursor") or "")
-        elif not done and pages and len(pages) >= MAX_GALLERY_PAGES_PER_RUN:
-            next_cursor = str(pages[-1].get("cursor") or "")
+        prefetched.clear()
+        retry_page_urls.update(slice_retry_pages)
+        done_cursor = str(done.get("next_cursor") or "") if isinstance(done, dict) else ""
+        new_slice_pages = [u for u in slice_page_urls if u not in processed_pages]
+        if not target_met and not stop_for_denied:
+            for u in new_slice_pages:
+                if u not in slice_retry_pages and not done_cursor.startswith(u + "|"):
+                    processed_pages.add(u)
+        pages_consumed += max(len(new_slice_pages), 1 if slice_page_urls else 0)
+
+        if target_met or stop_for_denied:
+            break
+
+        cand_cursor = ""
+        if done and done.get("exhausted") is False:
+            cand_cursor = done_cursor
+        elif done and done.get("exhausted") is True:
+            next_cursor = ""
+            break
+        elif not done and pages and len(pages) >= slice_pages_limit:
+            cand_cursor = str(pages[-1].get("cursor") or "")
+
+        if not cand_cursor or cand_cursor == slice_cursor:
+            next_cursor = cand_cursor if (cand_cursor and pages_consumed >= MAX_GALLERY_PAGES_PER_RUN) else ""
+            break
+        slice_cursor = cand_cursor
+        next_cursor = cand_cursor
+        if total_slices == 1 or total_slices % 5 == 0:
+            with storage.connect() as db:
+                prog = db.execute(
+                    "SELECT collected_count FROM batch_sources WHERE batch_id=? AND source_id=?",
+                    (batch_id, source_id),
+                ).fetchone()
+            config_store._event(
+                batch_id,
+                source_id,
+                "collect",
+                "running",
+                f"已扫描 {pages_consumed} 页，当前新增 {int(prog[0] if prog else 0)} 张",
+                source_status="running",
+            )
+
+    if target_met:
+        next_cursor = ""
+    elif deferred_cursor:
+        next_cursor = deferred_cursor
 
     with storage.connect() as db:
         counts = db.execute(

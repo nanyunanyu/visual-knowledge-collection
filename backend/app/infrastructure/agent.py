@@ -125,7 +125,7 @@ def _run_responses_authoring(
     model: str,
     *,
     session,
-    timeout_seconds: int = 300,
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Direct Responses API tool-calling fallback when Codex MCP cannot run or gateway rejects it."""
     profile = config_store._profile("agent")
@@ -135,10 +135,10 @@ def _run_responses_authoring(
     effort = config_store._agent_reasoning_effort()
     tools = _responses_tools()
     conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
-    deadline = time.monotonic() + timeout_seconds
+    deadline = (time.monotonic() + timeout_seconds) if (timeout_seconds is not None and timeout_seconds > 0) else None
 
     for _turn in range(20):
-        if time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             raise ValueError("子 Agent 探测与编写脚本超时")
         body = {
             "model": model,
@@ -157,12 +157,13 @@ def _run_responses_authoring(
                 }
             },
         }
+        req_timeout = 180 if deadline is None else max(30, min(180, int(deadline - time.monotonic())))
         result = provider._provider_request(
             base_url + "/responses",
             profile["api_key"],
             "子 Agent 网页嗅探",
             body,
-            timeout=max(30, min(120, int(deadline - time.monotonic()))),
+            timeout=req_timeout,
         )
         output = result.get("output") or []
         calls = [item for item in output if isinstance(item, dict) and item.get("type") == "function_call"]
@@ -198,7 +199,7 @@ def run_authoring_agent(
     *,
     entry_url: str,
     credentials: dict[str, Any] | None = None,
-    timeout_seconds: int = 300,
+    timeout_seconds: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run the sub-agent with controlled webprobe MCP tools (shell disabled) and return (answer, probe_state)."""
     from ..collection import sandbox
@@ -266,6 +267,7 @@ def run_authoring_agent(
             "-c", 'model_providers.source_factory.env_key="SOURCE_AGENT_API_KEY"',
             "-c", "mcp_servers.webprobe.command=" + json.dumps(sys.executable),
             "-c", "mcp_servers.webprobe.args=" + json.dumps(["-m", "app.collection.probe_mcp"]),
+            "-c", 'mcp_servers.webprobe.default_tools_approval_mode="approve"',
             *mcp_env_args,
             "-",
         ]
@@ -276,13 +278,14 @@ def run_authoring_agent(
         }
         env = {**inherited, "SOURCE_AGENT_API_KEY": profile["api_key"], "CODEX_HOME": str(codex_home)}
         before_external_call()
+        effective_timeout = timeout_seconds if (timeout_seconds is not None and timeout_seconds > 0) else None
         try:
             result = subprocess.run(
                 command,
                 input=prompt,
                 text=True,
                 capture_output=True,
-                timeout=timeout_seconds,
+                timeout=effective_timeout,
                 env=env,
                 cwd=folder,
             )
@@ -296,11 +299,23 @@ def run_authoring_agent(
             except ValueError:
                 probe_state = {}
 
+        codex_answer: dict[str, Any] | None = None
         if result.returncode == 0 and answer_path.is_file():
-            return json.loads(answer_path.read_text(encoding="utf-8")), probe_state
+            try:
+                parsed = json.loads(answer_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    codex_answer = parsed
+            except ValueError:
+                codex_answer = None
 
-        detail = result.stderr[-1000:]
-        # Fallback to direct Responses API tool calling when a gateway rejects Codex MCP wiring.
+        if codex_answer is not None and probe_state.get("probe_calls"):
+            return codex_answer, probe_state
+
+        detail = (result.stderr or "").strip()[-1000:]
+        if codex_answer is not None and not probe_state.get("probe_calls"):
+            codex_notes = str(codex_answer.get("notes") or "").strip()[:500]
+            detail = codex_notes or detail or "Codex 未执行任何网页探测工具调用"
+        # Fallback to direct Responses API tool calling when Codex MCP/code-mode host cannot run or gateway rejects it.
         if not probe_state.get("probe_calls"):
             session = ProbeSession(entry_url=entry_url, state_file=state_path, credentials=credentials)
             try:

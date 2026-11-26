@@ -32,6 +32,7 @@ _CONTRACT_GUIDE = """
    - 访问受阻事件：`{"event": "gate", "reason": "login|captcha|paywall", "message": "..."}`
    - 结束事件：`{"event": "done", "next_cursor": "...", "exhausted": true/false}`
 5. 注意：图片 URL 允许没有 .jpg/.png 扩展名（例如 `/api/files/123` 接口），只需确保请求可下载到真实的 JPEG/PNG 原图（尽量避开缩略图和 logo/icon）。
+6. 断点游标 `next_cursor` 应指向“下一个尚未采集的页面或偏移量”（避免重复返回已完成页）；若图片 URL 包含短时效签名 token（如 Google Sites `sitesv-images-rt` 或 S3 预签名），`stable_id` 请勿直接哈希易变签名串，应使用稳定资源 ID 或页面路径+序号。
 """.strip()
 
 
@@ -252,7 +253,7 @@ def author_and_validate(
         model,
         entry_url=entry_url,
         credentials=credentials,
-        timeout_seconds=300,
+        timeout_seconds=None,
     )
     status = answer.get("status")
     notes = str(answer.get("notes") or "").strip()
