@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import re
+import time
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import Any
@@ -432,17 +433,33 @@ def fetch_media(
     }
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
-    with httpx.Client(**client_kwargs) as client:
-        with client.stream("GET", url, headers=req_headers) as resp:
-            resp.raise_for_status()
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_bytes():
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError(f"媒体响应超过大小上限（{max_bytes:,} 字节）")
-                chunks.append(chunk)
-            blob = b"".join(chunks)
-            raw_ct = _mime_from_header(resp.headers.get("content-type", ""))
-            mime = _detect_image_mime(blob, raw_ct)
-            return blob, mime, str(resp.url)
+    retryable_statuses = {408, 425, 429, 500, 502, 503, 504}
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            with httpx.Client(**client_kwargs) as client:
+                with client.stream("GET", url, headers=req_headers) as resp:
+                    resp.raise_for_status()
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_bytes():
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(f"媒体响应超过大小上限（{max_bytes:,} 字节）")
+                        chunks.append(chunk)
+                    blob = b"".join(chunks)
+                    raw_ct = _mime_from_header(resp.headers.get("content-type", ""))
+                    mime = _detect_image_mime(blob, raw_ct)
+                    return blob, mime, str(resp.url)
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            if attempt == 2 or exc.response.status_code not in retryable_statuses:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+        except (httpx.TransportError, httpx.TimeoutException, OSError) as exc:
+            last_exc = exc
+            if attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc

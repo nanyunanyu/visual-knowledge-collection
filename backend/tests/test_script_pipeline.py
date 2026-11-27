@@ -742,3 +742,125 @@ def test_script_author_retries_transient_empty_trial_and_falls_back_to_last_pass
     # Broken script tried twice, then fell back to last_passing_script for trial + collect.
     assert seen_scripts[:3] == [("trial", False), ("trial", False), ("trial", True)]
     assert client.get(f"/api/v1/sources/{source_id}/adapter").json()["current"]["script_code"] == good_script
+
+
+def test_virtual_pagination_retries_transient_script_ssl_and_vision_drops(
+    isolated_collector_db, collector_vision, monkeypatch
+):
+    """Virtual-page scripts sharing entry URL must survive transient SSL errors on later slices and transient vision drops."""
+    monkeypatch.setenv("AGENT_API_KEY", "agent-key")
+    monkeypatch.setenv("AGENT_MAIN_MODEL", "main-model")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-model")
+    monkeypatch.setattr(gallery_engine, "INTERVAL_SECONDS", 0)
+
+    entry = "https://wind.example/maps"
+    all_keys = [f"map-{i}" for i in range(1, 7)]
+    blobs = {k: _solid_png_bytes(color=(i * 35 % 250, 90, 150)) for i, k in enumerate(all_keys, 1)}
+    state = {"slice2_attempts": 0, "vision_drop_once": False}
+
+    def fake_run_script(_code, *, entry_url, cursor="", max_pages=2, mode="collect", **_kwargs):
+        if mode == "trial":
+            return {
+                "ok": True,
+                "timed_out": False,
+                "returncode": 0,
+                "events": [
+                    {"event": "page", "url": entry, "cursor": "0"},
+                    {"event": "item", "image_url": "https://wind.example/img/map-1.png", "page_url": entry},
+                    {"event": "done", "next_cursor": "1", "exhausted": False},
+                ],
+                "item_count": 1,
+                "page_count": 1,
+                "errors": [],
+                "gates": [],
+                "done": {"event": "done", "next_cursor": "1", "exhausted": False},
+                "trial_checks": [],
+                "stdout": "",
+                "stderr": "",
+            }
+        offset = int(cursor or "0")
+        if offset == 4:
+            state["slice2_attempts"] += 1
+            if state["slice2_attempts"] == 1:
+                return {
+                    "ok": False,
+                    "timed_out": False,
+                    "returncode": 1,
+                    "events": [{"event": "error", "fatal": True, "message": "RuntimeError: [SSL: UNEXPECTED_EOF_WHILE_READING]"}],
+                    "item_count": 0,
+                    "page_count": 0,
+                    "errors": [{"event": "error", "fatal": True, "message": "RuntimeError: [SSL: UNEXPECTED_EOF_WHILE_READING]"}],
+                    "gates": [],
+                    "done": None,
+                    "trial_checks": [],
+                    "stdout": "",
+                    "stderr": "",
+                }
+        page_size = 2
+        pages_emitted = 0
+        events = []
+        start = offset
+        while start < len(all_keys) and pages_emitted < (max_pages or 10):
+            events.append({"event": "page", "url": entry, "cursor": str(start)})
+            for k in all_keys[start : start + page_size]:
+                events.append({"event": "item", "image_url": f"https://wind.example/img/{k}.png", "page_url": entry})
+                start += 1
+            pages_emitted += 1
+        exhausted = start >= len(all_keys)
+        done = {"event": "done", "next_cursor": "" if exhausted else str(start), "exhausted": exhausted}
+        events.append(done)
+        return {
+            "ok": True,
+            "timed_out": False,
+            "returncode": 0,
+            "events": events,
+            "item_count": sum(1 for e in events if e["event"] == "item"),
+            "page_count": pages_emitted,
+            "errors": [],
+            "gates": [],
+            "done": done,
+            "trial_checks": [],
+            "stdout": "",
+            "stderr": "",
+        }
+
+    orig_screen = backend.vision.service._screen_image
+
+    def flaky_screen(blob, context, settings, *, stage):
+        if stage == "recognition_screen" and not state["vision_drop_once"]:
+            state["vision_drop_once"] = True
+            raise backend.errors.BusinessError(502, "视觉识别失败：模型连接中断")
+        return orig_screen(blob, context, settings, stage=stage)
+
+    def fake_author(prompt, model, *, entry_url, credentials=None, timeout_seconds=None):
+        return (
+            {
+                "status": "ready",
+                "strategy_summary": "虚拟分页 JSON-LD 地图表",
+                "script_code": "def collect(ctx):\n    yield {'event': 'done', 'next_cursor': '', 'exhausted': True}",
+                "media_hosts": ["wind.example"],
+                "notes": "",
+            },
+            {"probe_calls": 1, "test_calls": 1},
+        )
+
+    monkeypatch.setattr(backend.infrastructure.fetch.socket, "getaddrinfo", lambda host, port, **_kw: [(0, 0, 0, "", ("93.184.216.34", port or 443))])
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", fake_author)
+    monkeypatch.setattr(sandbox, "probe_http", lambda target, **kw: {"url": target, "final_url": target, "status": 200, "content_type": "text/html", "links": [], "html_digest": ""})
+    monkeypatch.setattr(sandbox, "run_script", fake_run_script)
+    monkeypatch.setattr(sandbox, "fetch_media", lambda url, **kw: (blobs[url.rsplit("/", 1)[-1].split(".")[0]], "image/png", url))
+    monkeypatch.setattr(backend.vision.service, "_screen_image", flaky_screen)
+    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *a, **kw: {"source_order": [], "summary": "ok"})
+
+    created = client.post("/api/v1/batches", json={"kind": "manual", "urls": [entry]})
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["id"]
+    with backend.db.connect() as db:
+        source_id = db.execute("SELECT source_id FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0]
+    manual._source_task(batch_id, source_id)
+
+    detail = client.get(f"/api/v1/batches/{batch_id}/sources").json()
+    assert detail["status"] == "completed", detail
+    assert detail["sources"][0]["collected_count"] == 6
+    assert state["slice2_attempts"] == 2
+    assert state["vision_drop_once"] is True

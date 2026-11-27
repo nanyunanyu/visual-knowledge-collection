@@ -740,6 +740,34 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "HTTP 429" in message or "429" in message or _is_denied_error(exc)
 
 
+def _is_transient_sandbox_error(exc: Exception) -> bool:
+    if fetch.is_transient_error(exc):
+        return True
+    message = str(exc).lower()
+    if any(code in message for code in ("401", "403", "404", "410", "超过大小上限")):
+        return False
+    return any(
+        token in message
+        for token in (
+            "unexpected_eof",
+            "eof occurred",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "remoteprotocolerror",
+            "connecterror",
+            "readerror",
+            "broken pipe",
+            "temporarily unavailable",
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+        )
+    )
+
+
 def _fetch_script_media(
     session: PublicSession,
     source_url: str,
@@ -766,10 +794,12 @@ def _fetch_script_media(
                     raise Interrupted()
                 session.check_running()
                 continue
-            if attempt == 2 or not fetch.is_transient_error(fetch_exc):
+            if attempt == 2 or not _is_transient_sandbox_error(fetch_exc):
                 raise
-            if not session.stop.wait(0.2 * (attempt + 1)):
-                session.check_running()
+            wait_s = (0.4 * (attempt + 1)) if INTERVAL_SECONDS > 0 else 0
+            if wait_s > 0 and session.stop.wait(wait_s):
+                raise Interrupted()
+            session.check_running()
     raise ValueError("媒体下载失败")
 
 
@@ -933,19 +963,38 @@ def _collect_script_item(
             if keys:
                 _mark_seen(source_id, keys)
             return "unsuitable"
-        return "retryable" if fetch.is_transient_error(exc) else "unavailable"
+        return "retryable" if _is_transient_sandbox_error(exc) else "unavailable"
 
     session.check_running()
     with storage.connect() as db:
         duplicate = db.execute("SELECT 1 FROM image_hashes WHERE sha256=?", (digest,)).fetchone()
-    try:
-        recognition = None if duplicate else screened.get(digest) or vision._screen_image(blob, context, settings, stage="recognition_screen")
-    except BusinessError as exc:
-        if vision._empty_stream(exc):
-            return "vision_empty"
-        if vision._connection_dropped(exc):
-            return "vision_dropped"
-        raise
+    recognition = None
+    if not duplicate:
+        if digest in screened:
+            recognition = screened[digest]
+        else:
+            for vision_attempt in range(2):
+                try:
+                    recognition = vision._screen_image(blob, context, settings, stage="recognition_screen")
+                    break
+                except BusinessError as exc:
+                    if vision._empty_stream(exc):
+                        if vision_attempt == 0:
+                            delay = 2.0 if INTERVAL_SECONDS > 0 else 0
+                            if delay > 0 and session.stop.wait(delay):
+                                raise Interrupted()
+                            session.check_running()
+                            continue
+                        return "vision_empty"
+                    if vision._connection_dropped(exc):
+                        if vision_attempt == 0:
+                            delay = 2.0 if INTERVAL_SECONDS > 0 else 0
+                            if delay > 0 and session.stop.wait(delay):
+                                raise Interrupted()
+                            session.check_running()
+                            continue
+                        return "vision_dropped"
+                    raise
     if not duplicate and _script_vision_miss(recognition, context, kind=kind):
         outcome = recognition["relevance"] if recognition and recognition["relevance"] in {"unrelated", "uncertain"} else "unrelated"
         with storage.connect() as db:
@@ -1097,21 +1146,54 @@ def _collect_script_gallery(
         done: dict[str, Any] | None = None
         pages: list[dict[str, Any]] = []
 
+        def _run_slice_script() -> dict[str, Any]:
+            last_run: dict[str, Any] | None = None
+            last_exc: Exception | None = None
+            for script_attempt in range(3):
+                try:
+                    candidate = sandbox.run_script(
+                        script_code,
+                        entry_url=entry_url,
+                        cursor=slice_cursor,
+                        max_pages=slice_pages_limit,
+                        max_items=0,
+                        mode="collect",
+                        max_image_bytes=image_limit,
+                        headers=creds_headers,
+                        cookies=creds_cookies,
+                        completed_urls=list(processed_pages),
+                        timeout_seconds=360,
+                        verify_trial_samples=False,
+                    )
+                    last_run = candidate
+                    cand_events = candidate.get("events") or []
+                    cand_items = [ev for ev in cand_events if ev.get("event") == "item"]
+                    cand_gates = candidate.get("gates") or []
+                    cand_errors = candidate.get("errors") or []
+                    if cand_items or cand_gates or (candidate.get("ok") and not cand_errors):
+                        return candidate
+                    if script_attempt < 2:
+                        delay = (2.0 * (script_attempt + 1)) if INTERVAL_SECONDS > 0 else 0
+                        if delay > 0 and session.stop.wait(delay):
+                            raise Interrupted()
+                        session.check_running()
+                        continue
+                    return candidate
+                except Exception as exc:
+                    last_exc = exc
+                    if script_attempt == 2 or not _is_transient_sandbox_error(exc):
+                        raise
+                    delay = (2.0 * (script_attempt + 1)) if INTERVAL_SECONDS > 0 else 0
+                    if delay > 0 and session.stop.wait(delay):
+                        raise Interrupted()
+                    session.check_running()
+            if last_run is not None:
+                return last_run
+            assert last_exc is not None
+            raise last_exc
+
         while True:
-            run = sandbox.run_script(
-                script_code,
-                entry_url=entry_url,
-                cursor=slice_cursor,
-                max_pages=slice_pages_limit,
-                max_items=0,
-                mode="collect",
-                max_image_bytes=image_limit,
-                headers=creds_headers,
-                cookies=creds_cookies,
-                completed_urls=list(processed_pages),
-                timeout_seconds=360,
-                verify_trial_samples=False,
-            )
+            run = _run_slice_script()
             events = run.get("events") or []
             items = [ev for ev in events if ev.get("event") == "item"]
             pages = [ev for ev in events if ev.get("event") == "page"]
@@ -1295,11 +1377,16 @@ def _collect_script_gallery(
         retry_page_urls.update(slice_retry_pages)
         done_cursor = str(done.get("next_cursor") or "") if isinstance(done, dict) else ""
         new_slice_pages = [u for u in slice_page_urls if u not in processed_pages]
-        if not target_met and not stop_for_denied:
+        distinct_slice_pages = len(slice_page_urls) == len(set(slice_page_urls))
+        if not target_met and not stop_for_denied and distinct_slice_pages:
             for u in new_slice_pages:
-                if u not in slice_retry_pages and not done_cursor.startswith(u + "|"):
+                if (
+                    u != entry_url
+                    and u not in slice_retry_pages
+                    and not done_cursor.startswith(u + "|")
+                ):
                     processed_pages.add(u)
-        pages_consumed += max(len(new_slice_pages), 1 if slice_page_urls else 0)
+        pages_consumed += max(len(slice_page_urls) if not distinct_slice_pages else len(new_slice_pages), 1 if slice_page_urls else 0)
 
         if target_met or stop_for_denied:
             break
