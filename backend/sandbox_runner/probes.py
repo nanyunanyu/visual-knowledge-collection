@@ -222,7 +222,18 @@ def probe_http(
         except Exception:
             pass
         result["title"] = re.sub(r"\s+", " ", parser.title).strip()[:200]
-        result["links"] = parser.links[:80]
+        head_links = parser.links[:80]
+        head_urls = {item["url"] for item in head_links}
+        pager_links = [
+            item
+            for item in parser.links[80:]
+            if item["url"] not in head_urls
+            and (
+                re.search(r"[?&](?:page|p|offset|cursor)=", item["url"], re.I)
+                or re.search(r"\b(?:next|older|more|page)\b|下一页|下页", item.get("text", ""), re.I)
+            )
+        ][:20]
+        result["links"] = head_links + pager_links
         result["images"] = parser.images[:40]
         result["meta_images"] = parser.meta_images[:10]
         result["embedded_scripts"] = parser.scripts[:8]

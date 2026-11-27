@@ -47,6 +47,9 @@ SCRIPT_SLICE_MAX_PAGES = 2
 SCRIPT_PREFETCH_MAX_ITEMS = 60
 SCRIPT_PREFETCH_MAX_BYTES = 48 * constants.MIB
 SCRIPT_DENIED_BURST_LIMIT = 5
+SCRIPT_PREFETCH_INTERVAL = 0.35
+SCRIPT_DENIED_RETRY_DELAY = 2.5
+SCRIPT_DENIED_SLICE_COOLDOWN = 8.0
 JSON_TYPES = {"application/json", "application/ld+json", "text/json"}
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 XML_TYPES = {"application/xml", "text/xml"}
@@ -732,6 +735,11 @@ def _is_denied_error(exc: Exception) -> bool:
     return "HTTP 401" in message or "HTTP 403" in message or "401" in message or "403" in message
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    message = str(exc)
+    return "HTTP 429" in message or "429" in message or _is_denied_error(exc)
+
+
 def _fetch_script_media(
     session: PublicSession,
     source_url: str,
@@ -739,7 +747,9 @@ def _fetch_script_media(
     headers: dict[str, str],
     cookies: str,
     max_bytes: int,
+    retry_denied: bool = False,
 ) -> tuple[bytes, str, str]:
+    denied_retried = False
     for attempt in range(3):
         try:
             return sandbox.fetch_media(
@@ -749,6 +759,13 @@ def _fetch_script_media(
                 max_bytes=max_bytes,
             )
         except Exception as fetch_exc:
+            if retry_denied and not denied_retried and _is_rate_limit_error(fetch_exc):
+                denied_retried = True
+                delay = SCRIPT_DENIED_RETRY_DELAY if INTERVAL_SECONDS > 0 else 0
+                if delay > 0 and session.stop.wait(delay):
+                    raise Interrupted()
+                session.check_running()
+                continue
             if attempt == 2 or not fetch.is_transient_error(fetch_exc):
                 raise
             if not session.stop.wait(0.2 * (attempt + 1)):
@@ -767,14 +784,16 @@ def _prefetch_slice_media(
     skip_pages: set[str],
     max_items: int,
     count_cached: bool = False,
-) -> dict[str, tuple[str, Any]]:
+) -> tuple[dict[str, tuple[str, Any]], bool]:
     """Download fresh media bytes for a script slice before slow vision screening expires signed URLs."""
     prefetched: dict[str, tuple[str, Any]] = {}
     if max_items <= 0:
-        return prefetched
+        return prefetched, False
     total_bytes = 0
     budget_used = 0
     consecutive_denied = 0
+    hit_denied_burst = False
+    pace_delay = min(SCRIPT_PREFETCH_INTERVAL, INTERVAL_SECONDS) if INTERVAL_SECONDS > 0 else 0
     for item in items:
         if budget_used >= max_items or total_bytes >= SCRIPT_PREFETCH_MAX_BYTES:
             break
@@ -798,6 +817,9 @@ def _prefetch_slice_media(
             continue
         if source_url in prefetched:
             continue
+        if budget_used > 0 and pace_delay > 0:
+            if session.stop.wait(pace_delay):
+                raise Interrupted()
         session.check_running()
         item_headers = item.get("request_headers") if isinstance(item.get("request_headers"), dict) else {}
         try:
@@ -807,6 +829,7 @@ def _prefetch_slice_media(
                 headers={**creds_headers, **item_headers},
                 cookies=creds_cookies,
                 max_bytes=image_limit,
+                retry_denied=True,
             )
             prefetched[source_url] = ("ok", (blob, mime, resolved))
             total_bytes += len(blob)
@@ -818,10 +841,11 @@ def _prefetch_slice_media(
             if _is_denied_error(exc):
                 consecutive_denied += 1
                 if consecutive_denied >= SCRIPT_DENIED_BURST_LIMIT:
+                    hit_denied_burst = True
                     break
             else:
                 consecutive_denied = 0
-    return prefetched
+    return prefetched, hit_denied_burst
 
 
 def _collect_script_item(
@@ -1040,6 +1064,8 @@ def _collect_script_gallery(
     global_pos = 0
     next_cursor = ""
     stop_for_denied = False
+    consecutive_all_denied_slices = 0
+    any_slice_progress = False
 
     def _remaining_batch_target() -> int:
         with storage.connect() as db:
@@ -1062,155 +1088,210 @@ def _collect_script_gallery(
 
         total_slices += 1
         slice_pages_limit = min(SCRIPT_SLICE_MAX_PAGES, MAX_GALLERY_PAGES_PER_RUN - pages_consumed)
-        run = sandbox.run_script(
-            script_code,
-            entry_url=entry_url,
-            cursor=slice_cursor,
-            max_pages=slice_pages_limit,
-            max_items=0,
-            mode="collect",
-            max_image_bytes=image_limit,
-            headers=creds_headers,
-            cookies=creds_cookies,
-            completed_urls=list(processed_pages),
-            timeout_seconds=360,
-            verify_trial_samples=False,
-        )
-        events = run.get("events") or []
-        items = [ev for ev in events if ev.get("event") == "item"]
-        pages = [ev for ev in events if ev.get("event") == "page"]
-        errors = run.get("errors") or []
-        gates = run.get("gates") or []
-        done = run.get("done")
-
-        if gates:
-            gate = gates[0]
-            raise AdapterChanged(f"来源触发访问限制（{gate.get('reason') or 'gate'}）：{gate.get('message') or '需要登录、验证码或付费'}")
-        if not items and (not run.get("ok") or errors):
-            if total_slices == 1:
-                detail = errors[0].get("message") if errors else (run.get("stderr") or "").strip()[:300]
-                raise AdapterChanged(f"采集脚本运行失败：{detail or '未提取到图片条目'}")
-            deferred_cursor = deferred_cursor or slice_cursor
-            break
-
-        def _page_info_for(ev_idx: int) -> tuple[str, str]:
-            for back in range(ev_idx - 1, -1, -1):
-                if events[back].get("event") == "page":
-                    p_url = str(events[back].get("url") or "").strip()
-                    p_cursor = str(events[back].get("cursor") or p_url)
-                    return p_url, p_cursor
-            return "", slice_cursor
-
-        slice_page_urls = [str(ev.get("url") or "").strip() for ev in pages if ev.get("url")]
-        for u in slice_page_urls:
-            if u not in seen_page_set:
-                seen_page_set.add(u)
-                seen_page_urls.append(u)
-
-        remaining_target = _remaining_batch_target()
-        prefetch_cap = min(SCRIPT_PREFETCH_MAX_ITEMS, remaining_target) if remaining_target > 0 else SCRIPT_PREFETCH_MAX_ITEMS
-        prefetched = _prefetch_slice_media(
-            session,
-            source_id,
-            items,
-            image_limit=image_limit,
-            creds_headers=creds_headers,
-            creds_cookies=creds_cookies,
-            skip_pages=processed_pages,
-            max_items=prefetch_cap,
-            count_cached=remaining_target > 0,
-        )
-
+        slice_refreshes = 0
+        slice_processed_indices: set[int] = set()
         slice_retry_pages: set[str] = set()
-        consecutive_denied = 0
-        item_positions = [idx for idx, ev in enumerate(events) if ev.get("event") == "item"]
-        for event_idx in item_positions:
-            item = events[event_idx]
-            item_page_url = str(item.get("page_url") or "").strip()
-            if item_page_url and item_page_url in processed_pages:
-                known += 1
-                continue
-            session.check_running()
-            with storage.connect() as db:
-                if storage.image_target_reached(db, batch_id):
-                    target_met = True
-                    break
-            current_page_url, current_page_cursor = _page_info_for(event_idx)
-            outcome = _collect_script_item(
+        slice_had_non_denied = False
+        slice_denied_count = 0
+        slice_page_urls: list[str] = []
+        done: dict[str, Any] | None = None
+        pages: list[dict[str, Any]] = []
+
+        while True:
+            run = sandbox.run_script(
+                script_code,
+                entry_url=entry_url,
+                cursor=slice_cursor,
+                max_pages=slice_pages_limit,
+                max_items=0,
+                mode="collect",
+                max_image_bytes=image_limit,
+                headers=creds_headers,
+                cookies=creds_cookies,
+                completed_urls=list(processed_pages),
+                timeout_seconds=360,
+                verify_trial_samples=False,
+            )
+            events = run.get("events") or []
+            items = [ev for ev in events if ev.get("event") == "item"]
+            pages = [ev for ev in events if ev.get("event") == "page"]
+            errors = run.get("errors") or []
+            gates = run.get("gates") or []
+            done = run.get("done")
+
+            if gates:
+                gate = gates[0]
+                raise AdapterChanged(f"来源触发访问限制（{gate.get('reason') or 'gate'}）：{gate.get('message') or '需要登录、验证码或付费'}")
+            if not items and (not run.get("ok") or errors):
+                if total_slices == 1 and slice_refreshes == 0:
+                    detail = errors[0].get("message") if errors else (run.get("stderr") or "").strip()[:300]
+                    raise AdapterChanged(f"采集脚本运行失败：{detail or '未提取到图片条目'}")
+                deferred_cursor = deferred_cursor or slice_cursor
+                stop_for_denied = True
+                break
+
+            def _page_info_for(ev_idx: int) -> tuple[str, str]:
+                for back in range(ev_idx - 1, -1, -1):
+                    if events[back].get("event") == "page":
+                        p_url = str(events[back].get("url") or "").strip()
+                        p_cursor = str(events[back].get("cursor") or p_url)
+                        return p_url, p_cursor
+                return "", slice_cursor
+
+            slice_page_urls = [str(ev.get("url") or "").strip() for ev in pages if ev.get("url")]
+            for u in slice_page_urls:
+                if u not in seen_page_set:
+                    seen_page_set.add(u)
+                    seen_page_urls.append(u)
+
+            remaining_items = [
+                ev for idx_in_items, ev in enumerate(items) if idx_in_items not in slice_processed_indices
+            ]
+            remaining_target = _remaining_batch_target()
+            prefetch_cap = min(SCRIPT_PREFETCH_MAX_ITEMS, remaining_target) if remaining_target > 0 else SCRIPT_PREFETCH_MAX_ITEMS
+            prefetched, prefetch_denied_burst = _prefetch_slice_media(
                 session,
-                source,
-                item,
-                global_pos,
-                version,
-                options,
-                settings,
-                context,
-                screened,
-                kind=kind,
+                source_id,
+                remaining_items,
+                image_limit=image_limit,
                 creds_headers=creds_headers,
                 creds_cookies=creds_cookies,
-                prefetched=prefetched,
+                skip_pages=processed_pages,
+                max_items=prefetch_cap,
+                count_cached=remaining_target > 0,
             )
-            global_pos += 1
-            if outcome == "target_met":
-                target_met = True
-                break
-            if outcome == "denied":
-                denied += 1
-                unavailable += 1
-                consecutive_denied += 1
-                if item_page_url:
-                    slice_retry_pages.add(item_page_url)
-                elif current_page_url:
-                    slice_retry_pages.add(current_page_url)
-                if consecutive_denied >= SCRIPT_DENIED_BURST_LIMIT:
-                    stop_for_denied = True
-                    if not deferred_cursor:
-                        deferred_cursor = slice_cursor
-                    break
-                continue
+
             consecutive_denied = 0
-            if outcome == "known":
-                known += 1
-            elif outcome == "processed":
+            burst_denied_indices: list[int] = []
+            need_slice_refresh = False
+            item_positions = [idx for idx, ev in enumerate(events) if ev.get("event") == "item"]
+            for idx_in_items, event_idx in enumerate(item_positions):
+                if idx_in_items in slice_processed_indices:
+                    continue
+                item = events[event_idx]
+                item_page_url = str(item.get("page_url") or "").strip()
+                if item_page_url and item_page_url in processed_pages:
+                    known += 1
+                    slice_processed_indices.add(idx_in_items)
+                    continue
+                session.check_running()
                 with storage.connect() as db:
                     if storage.image_target_reached(db, batch_id):
                         target_met = True
                         break
-            elif outcome == "unrelated":
-                unrelated += 1
-            elif outcome == "below_resolution":
-                below_resolution += 1
-                unsuitable += 1
-            elif outcome == "retryable":
-                unavailable += 1
-                if current_page_url:
-                    retry_page_urls.add(current_page_url)
-                    slice_retry_pages.add(current_page_url)
-                if current_page_cursor and not deferred_cursor:
-                    deferred_cursor = current_page_cursor
-            elif outcome == "unavailable":
-                unavailable += 1
-            elif outcome == "vision_empty":
-                vision_empty += 1
-                if kind != "manual":
+                current_page_url, current_page_cursor = _page_info_for(event_idx)
+                outcome = _collect_script_item(
+                    session,
+                    source,
+                    item,
+                    global_pos,
+                    version,
+                    options,
+                    settings,
+                    context,
+                    screened,
+                    kind=kind,
+                    creds_headers=creds_headers,
+                    creds_cookies=creds_cookies,
+                    prefetched=prefetched,
+                )
+                global_pos += 1
+                if outcome == "target_met":
+                    target_met = True
+                    slice_processed_indices.add(idx_in_items)
+                    break
+                if outcome == "denied":
+                    consecutive_denied += 1
+                    burst_denied_indices.append(idx_in_items)
+                    if consecutive_denied >= SCRIPT_DENIED_BURST_LIMIT and slice_refreshes == 0:
+                        reclaim = len(burst_denied_indices) - 1
+                        denied = max(0, denied - reclaim)
+                        unavailable = max(0, unavailable - reclaim)
+                        slice_denied_count = max(0, slice_denied_count - reclaim)
+                        slice_processed_indices.difference_update(burst_denied_indices)
+                        need_slice_refresh = True
+                        break
+                    denied += 1
+                    unavailable += 1
+                    slice_denied_count += 1
+                    slice_processed_indices.add(idx_in_items)
+                    if item_page_url:
+                        slice_retry_pages.add(item_page_url)
+                    elif current_page_url:
+                        slice_retry_pages.add(current_page_url)
+                    if consecutive_denied >= SCRIPT_DENIED_BURST_LIMIT:
+                        # Already refreshed once; stop hammering this page and move on to the next slice.
+                        break
+                    continue
+                consecutive_denied = 0
+                burst_denied_indices.clear()
+                slice_processed_indices.add(idx_in_items)
+                if outcome == "known":
+                    known += 1
+                    slice_had_non_denied = True
+                elif outcome == "processed":
+                    slice_had_non_denied = True
+                    any_slice_progress = True
+                    with storage.connect() as db:
+                        if storage.image_target_reached(db, batch_id):
+                            target_met = True
+                            break
+                elif outcome == "unrelated":
+                    unrelated += 1
+                    slice_had_non_denied = True
+                    any_slice_progress = True
+                elif outcome == "below_resolution":
+                    below_resolution += 1
+                    unsuitable += 1
+                    slice_had_non_denied = True
+                elif outcome == "retryable":
+                    unavailable += 1
                     if current_page_url:
                         retry_page_urls.add(current_page_url)
                         slice_retry_pages.add(current_page_url)
                     if current_page_cursor and not deferred_cursor:
                         deferred_cursor = current_page_cursor
-            elif outcome == "vision_dropped":
-                vision_dropped += 1
-                if kind != "manual":
-                    if current_page_url:
-                        retry_page_urls.add(current_page_url)
-                        slice_retry_pages.add(current_page_url)
-                    if current_page_cursor and not deferred_cursor:
-                        deferred_cursor = current_page_cursor
-            else:
-                unsuitable += 1
+                elif outcome == "unavailable":
+                    unavailable += 1
+                elif outcome == "vision_empty":
+                    vision_empty += 1
+                    if kind != "manual":
+                        if current_page_url:
+                            retry_page_urls.add(current_page_url)
+                            slice_retry_pages.add(current_page_url)
+                        if current_page_cursor and not deferred_cursor:
+                            deferred_cursor = current_page_cursor
+                elif outcome == "vision_dropped":
+                    vision_dropped += 1
+                    if kind != "manual":
+                        if current_page_url:
+                            retry_page_urls.add(current_page_url)
+                            slice_retry_pages.add(current_page_url)
+                        if current_page_cursor and not deferred_cursor:
+                            deferred_cursor = current_page_cursor
+                else:
+                    unsuitable += 1
+                    slice_had_non_denied = True
 
-        prefetched.clear()
+            prefetched.clear()
+            if need_slice_refresh and not target_met:
+                slice_refreshes += 1
+                cooldown = SCRIPT_DENIED_SLICE_COOLDOWN if INTERVAL_SECONDS > 0 else 0
+                if cooldown > 0 and session.stop.wait(cooldown):
+                    raise Interrupted()
+                session.check_running()
+                continue
+            break
+
+        if slice_had_non_denied:
+            consecutive_all_denied_slices = 0
+        elif slice_denied_count >= SCRIPT_DENIED_BURST_LIMIT:
+            consecutive_all_denied_slices += 1
+            if not any_slice_progress and consecutive_all_denied_slices >= 3:
+                stop_for_denied = True
+                if not deferred_cursor:
+                    deferred_cursor = slice_cursor
+
         retry_page_urls.update(slice_retry_pages)
         done_cursor = str(done.get("next_cursor") or "") if isinstance(done, dict) else ""
         new_slice_pages = [u for u in slice_page_urls if u not in processed_pages]
@@ -1237,7 +1318,7 @@ def _collect_script_gallery(
             break
         slice_cursor = cand_cursor
         next_cursor = cand_cursor
-        if total_slices == 1 or total_slices % 5 == 0:
+        if total_slices == 1 or total_slices % 3 == 0:
             with storage.connect() as db:
                 prog = db.execute(
                     "SELECT collected_count FROM batch_sources WHERE batch_id=? AND source_id=?",

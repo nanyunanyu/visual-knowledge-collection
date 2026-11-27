@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -33,6 +34,7 @@ _CONTRACT_GUIDE = """
    - 结束事件：`{"event": "done", "next_cursor": "...", "exhausted": true/false}`
 5. 注意：图片 URL 允许没有 .jpg/.png 扩展名（例如 `/api/files/123` 接口），只需确保请求可下载到真实的 JPEG/PNG 原图（尽量避开缩略图和 logo/icon）。
 6. 断点游标 `next_cursor` 应指向“下一个尚未采集的页面或偏移量”（避免重复返回已完成页）；若图片 URL 包含短时效签名 token（如 Google Sites `sitesv-images-rt` 或 S3 预签名），`stable_id` 请勿直接哈希易变签名串，应使用稳定资源 ID 或页面路径+序号。
+7. 网络请求超时应不低于 30 秒，并对偶发超时/断连重试 1~2 次；入口页请求失败时应抛出异常或产出 `error` 事件，禁止 `except Exception: return` 静默吞错导致 0 条输出。
 """.strip()
 
 
@@ -272,26 +274,56 @@ def author_and_validate(
 
     creds_headers = credentials.get("headers") if isinstance((credentials or {}).get("headers"), dict) else {}
     creds_cookies = str((credentials or {}).get("cookies") or "")
-    trial = sandbox.run_script(
-        script_code,
-        entry_url=entry_url,
-        cursor="",
-        max_pages=8,
-        max_items=12,
-        mode="trial",
-        max_image_bytes=options["max_image_mib"] * constants.MIB,
-        headers=creds_headers,
-        cookies=creds_cookies,
-        timeout_seconds=90,
-        verify_trial_samples=False,
-    )
+
+    def _run_trial(candidate_code: str) -> dict[str, Any]:
+        return sandbox.run_script(
+            candidate_code,
+            entry_url=entry_url,
+            cursor="",
+            max_pages=8,
+            max_items=12,
+            mode="trial",
+            max_image_bytes=options["max_image_mib"] * constants.MIB,
+            headers=creds_headers,
+            cookies=creds_cookies,
+            timeout_seconds=90,
+            verify_trial_samples=False,
+        )
+
+    trial = _run_trial(script_code)
+    items = [ev for ev in (trial.get("events") or []) if ev.get("event") == "item"]
+    if not items and not trial.get("gates"):
+        # Retry once for slow/flaky upstream sites before falling back or failing.
+        if check_running:
+            check_running()
+        time.sleep(1.0)
+        trial = _run_trial(script_code)
+        items = [ev for ev in (trial.get("events") or []) if ev.get("event") == "item"]
+
+    if not items and not trial.get("gates"):
+        last_passing = str(probe_state.get("last_passing_script") or "").strip()
+        if last_passing and last_passing != script_code:
+            try:
+                sandbox.validate_script(last_passing)
+                fallback_trial = _run_trial(last_passing)
+                fallback_items = [ev for ev in (fallback_trial.get("events") or []) if ev.get("event") == "item"]
+                if fallback_items and not fallback_trial.get("gates"):
+                    script_code = last_passing
+                    trial = fallback_trial
+                    items = fallback_items
+            except Exception:
+                pass
+
     if trial.get("gates"):
         gate = trial["gates"][0]
         raise ValueError(f"该来源需人工或凭据接入：{gate.get('message') or gate.get('reason') or '触发访问拦截'}")
-    items = [ev for ev in (trial.get("events") or []) if ev.get("event") == "item"]
     if not items:
         errors = trial.get("errors") or []
-        detail = errors[0].get("message") if errors else (trial.get("stderr") or "").strip()[:300]
+        detail = (
+            errors[0].get("message")
+            if errors
+            else (trial.get("stderr") or "").strip()[:300] or (trial.get("stdout") or "").strip()[-200:]
+        )
         raise ValueError(f"沙箱试采未发现可下载的 JPEG/PNG：{detail or '脚本未产出图片条目'}")
 
     samples, cached_blobs = _screen_trial_samples(

@@ -543,3 +543,202 @@ def test_chunked_script_collection_prefetches_signed_urls_and_skips_inclusive_ov
     collect_calls = [c for c in state["script_calls"] if c[0] == "collect"]
     assert len(collect_calls) == 3
     assert all(max_p == gallery_engine.SCRIPT_SLICE_MAX_PAGES for _, _, max_p in collect_calls)
+
+
+def test_chunked_script_collection_recovers_from_transient_403_burst_and_continues(
+    isolated_collector_db, collector_vision, monkeypatch
+):
+    """A transient 403 burst on one slice should trigger cooldown+refresh and keep collecting subsequent pages."""
+    monkeypatch.setenv("AGENT_API_KEY", "agent-key")
+    monkeypatch.setenv("AGENT_MAIN_MODEL", "main-model")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-model")
+    monkeypatch.setattr(gallery_engine, "INTERVAL_SECONDS", 0)
+
+    entry = "https://burst.example/gallery"
+    page_urls = [entry, "https://burst.example/p1", "https://burst.example/p2"]
+    blobs = {f"img-{i}": _solid_png_bytes(color=(i * 20 % 250, 80, 120)) for i in range(1, 10)}
+    # Page 1 has 6 images (first attempt triggers 5 consecutive 403s -> triggers slice refresh); Page 2 has 2 images.
+    page_items = {
+        "https://burst.example/p1": [f"img-{i}" for i in range(1, 7)],
+        "https://burst.example/p2": ["img-7", "img-8"],
+    }
+    state = {"gen": 0, "p1_runs": 0}
+
+    def fake_run_script(_code, *, entry_url, cursor="", max_pages=2, mode="collect", **_kwargs):
+        state["gen"] += 1
+        gen = state["gen"]
+        if mode == "trial":
+            return {
+                "ok": True,
+                "timed_out": False,
+                "returncode": 0,
+                "events": [
+                    {"event": "page", "url": "https://burst.example/p1", "cursor": "https://burst.example/p1"},
+                    {"event": "item", "image_url": f"https://burst.example/img/img-1?tok={gen}", "page_url": "https://burst.example/p1"},
+                    {"event": "done", "next_cursor": "https://burst.example/p1", "exhausted": False},
+                ],
+                "item_count": 1,
+                "page_count": 1,
+                "errors": [],
+                "gates": [],
+                "done": {"event": "done", "next_cursor": "https://burst.example/p1", "exhausted": False},
+                "trial_checks": [],
+                "stdout": "",
+                "stderr": "",
+            }
+        start_idx = page_urls.index(cursor) if cursor in page_urls else 0
+        window = page_urls[start_idx : start_idx + (max_pages or len(page_urls))]
+        if "https://burst.example/p1" in window:
+            state["p1_runs"] += 1
+        events = []
+        for p in window:
+            for key in page_items.get(p, []):
+                events.append({
+                    "event": "item",
+                    "image_url": f"https://burst.example/img/{key}?tok={gen}&run={state['p1_runs']}",
+                    "page_url": p,
+                    "stable_id": f"{key}-{gen}",
+                })
+            events.append({"event": "page", "url": p, "cursor": p})
+        exhausted = (start_idx + len(window)) >= len(page_urls)
+        done = {"event": "done", "next_cursor": window[-1], "exhausted": exhausted}
+        events.append(done)
+        return {
+            "ok": True,
+            "timed_out": False,
+            "returncode": 0,
+            "events": events,
+            "item_count": sum(1 for e in events if e["event"] == "item"),
+            "page_count": len(window),
+            "errors": [],
+            "gates": [],
+            "done": done,
+            "trial_checks": [],
+            "stdout": "",
+            "stderr": "",
+        }
+
+    def fake_fetch_media(url, **_kwargs):
+        key = url.split("/img/")[1].split("?")[0]
+        # First collect run of p1 returns 403 for img-2..img-6 (5 consecutive 403s); refresh run succeeds!
+        if "run=1" in url and key in {"img-2", "img-3", "img-4", "img-5", "img-6"}:
+            raise ValueError("沙箱服务失败（HTTP 502）：Client error '403 Forbidden'")
+        return blobs[key], "image/png", url
+
+    def fake_author(prompt, model, *, entry_url, credentials=None, timeout_seconds=None):
+        return (
+            {
+                "status": "ready",
+                "strategy_summary": "限流恢复测试",
+                "script_code": "def collect(ctx):\n    yield {'event': 'done', 'next_cursor': '', 'exhausted': True}\n",
+                "media_hosts": ["burst.example"],
+                "notes": "",
+            },
+            {"probe_calls": 1, "test_calls": 1},
+        )
+
+    monkeypatch.setattr(backend.infrastructure.fetch.socket, "getaddrinfo", lambda host, port, **_kw: [(0, 0, 0, "", ("93.184.216.34", port or 443))])
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", fake_author)
+    monkeypatch.setattr(sandbox, "probe_http", lambda target, **kw: {"url": target, "final_url": target, "status": 200, "content_type": "text/html", "links": [], "html_digest": ""})
+    monkeypatch.setattr(sandbox, "run_script", fake_run_script)
+    monkeypatch.setattr(sandbox, "fetch_media", fake_fetch_media)
+    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *a, **kw: {"source_order": [], "summary": "ok"})
+
+    created = client.post("/api/v1/batches", json={"kind": "manual", "urls": [entry]})
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["id"]
+    with backend.db.connect() as db:
+        source_id = db.execute("SELECT source_id FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0]
+    manual._source_task(batch_id, source_id)
+
+    detail = client.get(f"/api/v1/batches/{batch_id}/sources").json()
+    assert detail["status"] == "completed", detail
+    assert detail["sources"][0]["collected_count"] == 8
+    assert state["p1_runs"] >= 2
+
+
+def test_script_author_retries_transient_empty_trial_and_falls_back_to_last_passing_script(
+    isolated_collector_db, collector_vision, monkeypatch
+):
+    monkeypatch.setenv("AGENT_API_KEY", "agent-key")
+    monkeypatch.setenv("AGENT_MAIN_MODEL", "main-model")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "sub-model")
+    monkeypatch.setattr(script_author.time, "sleep", lambda _s: None)
+
+    entry = "https://flowcharts.example/commodities/energy"
+    png = _solid_png_bytes(color=(30, 140, 210))
+    broken_script = "def collect(ctx):\n    yield {'event': 'done', 'next_cursor': '', 'exhausted': True}"
+    good_script = (
+        "def collect(ctx):\n"
+        "    yield {'event': 'item', 'image_url': 'https://flowcharts.example/orig/chart1.png', 'title': 'Energy 2024'}\n"
+        "    yield {'event': 'done', 'next_cursor': '', 'exhausted': True}"
+    )
+    seen_scripts = []
+
+    def fake_author(prompt, model, *, entry_url, credentials=None, timeout_seconds=None):
+        return (
+            {
+                "status": "ready",
+                "strategy_summary": "LLNL 静态 PNG 列表",
+                "script_code": broken_script,
+                "media_hosts": ["flowcharts.example"],
+                "notes": "",
+            },
+            {"probe_calls": 2, "test_calls": 2, "last_passing_script": good_script},
+        )
+
+    def fake_run_script(code, *, mode="trial", **_kwargs):
+        seen_scripts.append((mode, code == good_script))
+        if code == good_script:
+            return {
+                "ok": True,
+                "timed_out": False,
+                "returncode": 0,
+                "events": [
+                    {"event": "item", "image_url": "https://flowcharts.example/orig/chart1.png", "title": "Energy 2024"},
+                    {"event": "done", "next_cursor": "", "exhausted": True},
+                ],
+                "item_count": 1,
+                "page_count": 1,
+                "errors": [],
+                "gates": [],
+                "done": {"event": "done", "next_cursor": "", "exhausted": True},
+                "trial_checks": [],
+                "stdout": "",
+                "stderr": "",
+            }
+        return {
+            "ok": True,
+            "timed_out": False,
+            "returncode": 0,
+            "events": [{"event": "done", "next_cursor": "", "exhausted": True}],
+            "item_count": 0,
+            "page_count": 0,
+            "errors": [],
+            "gates": [],
+            "done": {"event": "done", "next_cursor": "", "exhausted": True},
+            "trial_checks": [],
+            "stdout": "",
+            "stderr": "",
+        }
+
+    monkeypatch.setattr(backend.infrastructure.fetch.socket, "getaddrinfo", lambda host, port, **_kw: [(0, 0, 0, "", ("93.184.216.34", port or 443))])
+    monkeypatch.setattr(backend.infrastructure.agent, "run_authoring_agent", fake_author)
+    monkeypatch.setattr(sandbox, "probe_http", lambda target, **kw: {"url": target, "final_url": target, "status": 200, "content_type": "text/html", "links": [], "html_digest": ""})
+    monkeypatch.setattr(sandbox, "run_script", fake_run_script)
+    monkeypatch.setattr(sandbox, "fetch_media", lambda url, **kw: (png, "image/png", url))
+    monkeypatch.setattr(backend.infrastructure.agent, "_run_codex", lambda *a, **kw: {"source_order": [], "summary": "ok"})
+
+    created = client.post("/api/v1/batches", json={"kind": "manual", "urls": [entry]})
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["id"]
+    with backend.db.connect() as db:
+        source_id = db.execute("SELECT source_id FROM batch_sources WHERE batch_id=?", (batch_id,)).fetchone()[0]
+    manual._source_task(batch_id, source_id)
+
+    detail = client.get(f"/api/v1/batches/{batch_id}/sources").json()
+    assert detail["status"] == "completed", detail
+    assert detail["sources"][0]["collected_count"] == 1
+    # Broken script tried twice, then fell back to last_passing_script for trial + collect.
+    assert seen_scripts[:3] == [("trial", False), ("trial", False), ("trial", True)]
+    assert client.get(f"/api/v1/sources/{source_id}/adapter").json()["current"]["script_code"] == good_script

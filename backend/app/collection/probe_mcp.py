@@ -93,7 +93,14 @@ class ProbeSession:
                     return loaded
             except ValueError:
                 pass
-        return {"probe_calls": 0, "test_calls": 0, "visited_urls": [], "last_passing_sha256": "", "last_trial": None}
+        return {
+            "probe_calls": 0,
+            "test_calls": 0,
+            "visited_urls": [],
+            "last_passing_sha256": "",
+            "last_passing_script": "",
+            "last_trial": None,
+        }
 
     def _save_state(self) -> None:
         if not self.state_file:
@@ -192,6 +199,7 @@ class ProbeSession:
             valid_images = [c for c in trial["trial_checks"] if c.get("valid")]
             if trial["ok"] and valid_images:
                 self.state["last_passing_sha256"] = hashlib.sha256(script_code.encode("utf-8")).hexdigest()
+                self.state["last_passing_script"] = script_code
                 self.state["last_trial"] = summary_trial
             self._save_state()
             return summary_trial
