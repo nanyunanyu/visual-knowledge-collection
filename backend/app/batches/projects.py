@@ -21,7 +21,7 @@ class BatchProjectInput(BaseModel):
 def list_projects():
     with storage.connect() as db:
         rows = db.execute("""SELECT p.id,p.name,p.created_at,p.updated_at,COUNT(b.id) AS batch_count
-            FROM projects p LEFT JOIN batches b ON b.project_id=p.id
+            FROM projects p LEFT JOIN batches b ON b.project_id=p.id AND b.archived_at=''
             GROUP BY p.id ORDER BY CASE WHEN p.id=? THEN 0 ELSE 1 END,p.name""",
                           (UNGROUPED_PROJECT_ID,)).fetchall()
     return [storage.row_dict(row) for row in rows]

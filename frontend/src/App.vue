@@ -22,7 +22,7 @@ const nav = [
 <template>
   <div class="app-shell">
     <aside class="sidebar">
-      <router-link to="/" class="brand"><span class="brand-icon"><el-icon><Connection /></el-icon></span><span>知图工坊<span class="brand-en">VISUAL KNOWLEDGE</span></span></router-link>
+      <router-link to="/" class="brand"><span class="brand-icon"><el-icon><Connection /></el-icon></span><span>知识图文<span class="brand-en">VISUAL KNOWLEDGE</span></span></router-link>
       <div class="nav-label">数据生产</div>
       <nav><router-link v-for="item in nav" :key="item.path" :to="item.path" :class="{ selected: item.path === '/' ? route.path === '/' : route.path.startsWith(item.path) }"><el-icon><component :is="item.icon" /></el-icon>{{ item.label }}</router-link></nav>
       <div class="sidebar-footer"><router-link to="/settings" class="settings-link" aria-label="设置"><el-icon><Setting /></el-icon> 设置</router-link></div>

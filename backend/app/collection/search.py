@@ -168,7 +168,9 @@ def config() -> dict:
     except BusinessError:
         verified = False
     return {"search_verified": verified, "weekly_enabled": config_store._stored_setting("discovery.weekly_enabled") == "1",
-            "subjects": list(constants.VISION_CATEGORIES), "interval_days": WEEK.days}
+            "subjects": list(constants.VISION_CATEGORIES),
+            "categories": {name: list(subjects) for name, subjects in constants.VISION_SUBJECTS.items()},
+            "interval_days": WEEK.days}
 
 
 @dataclass(frozen=True)

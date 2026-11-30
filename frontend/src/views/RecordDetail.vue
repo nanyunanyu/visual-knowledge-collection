@@ -29,7 +29,7 @@ const generationPolling = new AbortController();
 
 function listQuery() {
   const query: Record<string, string> = {};
-  for (const key of ["batch_id", "status", "q", "vision_state"] as const) {
+  for (const key of ["batch_id", "status", "q", "vision_state", "discipline", "subfield"] as const) {
     const value = String(route.query[key] || "");
     if (value && !(props.qualityOnly && key === "vision_state")) query[key] = value;
   }
@@ -152,7 +152,7 @@ async function stopVision() {
   } catch (e) { ElMessage.error((e as Error).message); }
   finally { stopping.value = false; void refreshJob(); }
 }
-watch(() => [recordId.value, route.query.batch_id, route.query.status, route.query.q, route.query.vision_state, props.qualityOnly], () => { void load(); }, { immediate: true });
+watch(() => [recordId.value, route.query.batch_id, route.query.status, route.query.q, route.query.vision_state, route.query.discipline, route.query.subfield, props.qualityOnly], () => { void load(); }, { immediate: true });
 onMounted(() => {
   window.addEventListener("keydown", onKey);
   if (!props.qualityOnly) {

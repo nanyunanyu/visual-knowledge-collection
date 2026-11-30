@@ -30,16 +30,51 @@ class SourceBatchInput(BaseModel):
 
 
 
-def list_batches():
+def list_batches(archived: str = ""):
+    if archived not in {"", "0", "1", "all"}:
+        raise BusinessError(422, "archived 参数无效")
+    where = "" if archived == "all" else " WHERE b.archived_at" + ("!=''" if archived == "1" else "=''")
     with storage.connect() as db:
         rows = db.execute("""SELECT b.*,COUNT(r.id) AS total,
           SUM(CASE WHEN r.status='approved' THEN 1 ELSE 0 END) AS approved,
           SUM(CASE WHEN r.status='pending' THEN 1 ELSE 0 END) AS pending,
           SUM(CASE WHEN r.status='rejected' THEN 1 ELSE 0 END) AS rejected,
           (SELECT kind FROM gallery_jobs WHERE batch_id=b.id) AS kind,p.name AS project_name
-          FROM batches b LEFT JOIN records r ON r.batch_id=b.id LEFT JOIN projects p ON p.id=b.project_id
-          GROUP BY b.id,p.name ORDER BY b.created_at DESC""").fetchall()
+          FROM batches b LEFT JOIN records r ON r.batch_id=b.id LEFT JOIN projects p ON p.id=b.project_id"""
+          + where + " GROUP BY b.id,p.name ORDER BY b.created_at DESC").fetchall()
     return [storage.row_dict(r) for r in rows]
+
+
+def _require_batch(db, batch_id: str):
+    row = db.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+    if not row:
+        raise BusinessError(404, "未找到该批次")
+    return row
+
+
+def _reject_archived(row):
+    if row["archived_at"]:
+        raise BusinessError(409, "请先取消归档后再恢复或重试")
+
+
+def archive_batch(batch_id: str):
+    with storage.connect() as db:
+        db.lock(f"batch:{batch_id}")
+        row = _require_batch(db, batch_id)
+        if row["archived_at"]:
+            return {"ok": True, "archived": True}
+        if row["status"] in {"queued", "running"}:
+            raise BusinessError(409, "请先取消正在运行的批次")
+        db.execute("UPDATE batches SET archived_at=? WHERE id=?", (storage.now(), batch_id))
+    return {"ok": True, "archived": True}
+
+
+def unarchive_batch(batch_id: str):
+    with storage.connect() as db:
+        db.lock(f"batch:{batch_id}")
+        _require_batch(db, batch_id)
+        db.execute("UPDATE batches SET archived_at='' WHERE id=?", (batch_id,))
+    return {"ok": True, "archived": False}
 
 
 def _resolve_pasted_urls(db, urls: list[str]) -> list[str]:
@@ -190,9 +225,8 @@ def resume_batch(batch_id: str, payload: ResumeInput | None = None):
     retry_failed = bool(payload and payload.retry_failed)
     with storage.connect() as db:
         db.lock(f"batch:{batch_id}", "vision-review")
-        row = db.execute("SELECT status FROM batches WHERE id=?", (batch_id,)).fetchone()
-        if not row:
-            raise BusinessError(404, "未找到该批次")
+        row = _require_batch(db, batch_id)
+        _reject_archived(row)
         if row["status"] != "cancelled":
             raise BusinessError(409, "只有已取消的批次可以恢复")
         kind = runs.resume_cancelled_batch(db, batch_id, retry_failed=retry_failed)
@@ -232,7 +266,7 @@ def delete_batch(batch_id: str):
 def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset: int = 0):
     with storage.connect() as db:
 
-        batch = db.execute("SELECT status,target_images FROM batches WHERE id=?", (batch_id,)).fetchone()
+        batch = db.execute("SELECT status,target_images,archived_at FROM batches WHERE id=?", (batch_id,)).fetchone()
         if not batch:
             raise BusinessError(404, "未找到该批次")
         source_total, source_active = db.execute("""SELECT COUNT(*),COUNT(CASE WHEN status IN ('running','queued') THEN 1 END)
@@ -264,8 +298,8 @@ def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset:
         count = item.get("collected_count") or 0
         item["low_yield"] = item.get("status") == "succeeded" and 0 < count <= constants.LOW_YIELD_MAX
         sources.append(item)
-    return {"status": batch["status"], "target_images": batch["target_images"], "collected_images": collected_images,
-            "retryable_count": retryable_count,
+    return {"status": batch["status"], "target_images": batch["target_images"], "archived_at": batch["archived_at"],
+            "collected_images": collected_images, "retryable_count": retryable_count,
             "discovery": discovery_detail, "sources": sources,
             "source_total": source_total, "events": [storage.row_dict(row) for row in events],
             "vision": {"counts": counts, "failures": [storage.row_dict(row) for row in failures], "job": storage.row_dict(job) if job else None,
@@ -334,8 +368,8 @@ def retry_sources(batch_id: str, payload: SourceRetryInput):
     requested = list(dict.fromkeys(payload.source_ids))
     with storage.connect() as db:
         db.lock(f"batch:{batch_id}", "vision-review")
-        if not db.execute("SELECT 1 FROM batches WHERE id=?", (batch_id,)).fetchone():
-            raise BusinessError(404, "未找到该批次")
+        row = _require_batch(db, batch_id)
+        _reject_archived(row)
         if db.execute("SELECT 1 FROM batch_vision_jobs WHERE batch_id=? AND status='running'", (batch_id,)).fetchone():
             raise BusinessError(409, "请等待批次 AI 补跑结束后再重试来源")
         if db.execute("SELECT 1 FROM review_vision_queue WHERE batch_id=? LIMIT 1", (batch_id,)).fetchone():

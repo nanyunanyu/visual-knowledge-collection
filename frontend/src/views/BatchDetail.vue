@@ -7,6 +7,7 @@ import { api, date, statusText, statusType, visionLabels, type Data, type Vision
 
 type Detail = {
   status: string;
+  archived_at: string;
   events: Data[];
   sources: Data[];
   source_total: number;
@@ -36,7 +37,8 @@ const collected = computed(() => detail.value?.collected_images ?? summary.value
 const target = computed(() => detail.value?.target_images ?? summary.value?.target_images ?? 0);
 const progress = computed(() => target.value ? Math.min(100, Math.round(100 * Number(collected.value) / Number(target.value))) : 0);
 const kindLabel = computed(() => batchKind[summary.value?.kind] || (summary.value?.status === "imported" ? "导入" : "手选来源"));
-const retryBlocked = computed(() => vision.value?.job?.status === "running" || !!error.value || retryingSources.value);
+const isArchived = computed(() => Boolean(detail.value?.archived_at || summary.value?.archived_at));
+const retryBlocked = computed(() => isArchived.value || vision.value?.job?.status === "running" || !!error.value || retryingSources.value);
 const retryableCount = computed(() => detail.value?.retryable_count || 0);
 const showVision = computed(() => {
   const item = vision.value;
@@ -113,7 +115,7 @@ function stop() { if (timer !== undefined) window.clearInterval(timer); timer = 
 async function loadSummary() {
   const id = batchId.value;
   try {
-    const rows = await api<Data[]>("/batches");
+    const rows = await api<Data[]>("/batches?archived=all");
     if (id !== batchId.value) return;
     summary.value = rows.find(item => item.id === id) || summary.value;
   } catch (e) { if (id === batchId.value && !summary.value) error.value = (e as Error).message; }
@@ -128,7 +130,7 @@ async function refresh() {
     restoringSelection = true;
     detail.value = result;
     error.value = "";
-    if (summary.value) Object.assign(summary.value, { status: result.status, target_images: result.target_images, collected_images: result.collected_images });
+    if (summary.value) Object.assign(summary.value, { status: result.status, archived_at: result.archived_at, target_images: result.target_images, collected_images: result.collected_images });
     pruneSelection();
     await restoreSelection();
   } catch (e) {
@@ -251,6 +253,25 @@ async function recheckVision() {
   } catch (e) { ElMessage.error((e as Error).message); }
   finally { await refresh(); startingVision.value = false; }
 }
+async function archiveBatch() {
+  try {
+    await ElMessageBox.confirm("归档后该批次会从当前列表中移出，记录仍可在图文审核中查看。", "归档批次", { confirmButtonText: "归档", cancelButtonText: "取消" });
+  } catch { return; }
+  try {
+    await api(`/batches/${encodeURIComponent(batchId.value)}/archive`, { method: "POST" });
+    ElMessage.success("已归档批次");
+    await loadSummary();
+    await refresh();
+  } catch (e) { ElMessage.error((e as Error).message); }
+}
+async function unarchiveBatch() {
+  try {
+    await api(`/batches/${encodeURIComponent(batchId.value)}/unarchive`, { method: "POST" });
+    ElMessage.success("已取消归档");
+    await loadSummary();
+    await refresh();
+  } catch (e) { ElMessage.error((e as Error).message); }
+}
 async function cancelBatch() {
   try {
     await api(`/batches/${encodeURIComponent(batchId.value)}/cancel`, { method: "POST" });
@@ -289,13 +310,19 @@ onUnmounted(() => { stop(); requestId++; });
     <div>
       <button type="button" class="text-link back-link" @click="router.push('/batches')">← 返回列表</button>
       <h1>{{ summary?.name || "批次运行详情" }}</h1>
-      <p><el-tag v-if="detail || summary" :type="statusType[(detail?.status || summary?.status) as string] || 'info'">{{ statusText[(detail?.status || summary?.status) as string] || detail?.status || summary?.status }}</el-tag> {{ summary?.project_name || "未分组" }} · {{ kindLabel }}</p>
+      <p>
+        <el-tag v-if="detail || summary" :type="statusType[(detail?.status || summary?.status) as string] || 'info'">{{ statusText[(detail?.status || summary?.status) as string] || detail?.status || summary?.status }}</el-tag>
+        <el-tag v-if="isArchived" type="info" effect="plain">已归档</el-tag>
+        {{ summary?.project_name || "未分组" }} · {{ kindLabel }}
+      </p>
     </div>
     <div class="detail-actions">
       <el-button @click="router.push('/records?batch_id=' + batchId)">审核记录</el-button>
       <el-button @click="exportBatch">导出</el-button>
+      <el-button v-if="isArchived" @click="unarchiveBatch">取消归档</el-button>
+      <el-button v-else-if="!['queued','running'].includes(detail?.status || summary?.status || '')" @click="archiveBatch">归档</el-button>
       <el-button v-if="['queued','running'].includes(detail?.status || '')" type="danger" plain @click="cancelBatch">取消批次</el-button>
-      <el-button v-if="detail?.status === 'cancelled'" type="primary" plain @click="resumeOpen = true">恢复</el-button>
+      <el-button v-if="detail?.status === 'cancelled' && !isArchived" type="primary" plain @click="resumeOpen = true">恢复</el-button>
     </div>
   </div>
   <el-alert v-if="error" :title="error" type="error" :closable="false" class="detail-alert" />

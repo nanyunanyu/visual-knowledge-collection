@@ -174,6 +174,7 @@ class RecordFilters(BaseModel):
     batch_id: str = ""
     status: str = ""
     discipline: str = ""
+    subfield: str = ""
     quality: str = ""
     q: str = ""
     vision_state: constants.VisionFilter = ""
@@ -185,7 +186,7 @@ class ReviewVisionInput(BaseModel):
 
 def _record_filters(filters: RecordFilters) -> tuple[list[str], list[str]]:
     clauses, args = [], []
-    for col in ("batch_id", "status", "discipline", "quality"):
+    for col in ("batch_id", "status", "discipline", "subfield", "quality"):
         val = getattr(filters, col)
         if val:
             clauses.append(f"r.{col}=?")
@@ -200,11 +201,11 @@ def _record_filters(filters: RecordFilters) -> tuple[list[str], list[str]]:
         args.extend(states)
     return clauses, args
 
-def list_records(batch_id: str = "", status: str = "", discipline: str = "", quality: str = "", q: str = "",
-                 limit: int = 200, offset: int = 0, vision_state: constants.VisionFilter = ""):
+def list_records(batch_id: str = "", status: str = "", discipline: str = "", subfield: str = "", quality: str = "",
+                 q: str = "", limit: int = 200, offset: int = 0, vision_state: constants.VisionFilter = ""):
     limit = min(max(limit, 1), 500)
     clauses, args = _record_filters(RecordFilters(batch_id=batch_id, status=status, discipline=discipline,
-                                                 quality=quality, q=q, vision_state=vision_state))
+                                                 subfield=subfield, quality=quality, q=q, vision_state=vision_state))
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     with storage.connect() as db:
 
@@ -217,10 +218,10 @@ def list_records(batch_id: str = "", status: str = "", discipline: str = "", qua
             + where + " ORDER BY r.created_at DESC,r.id LIMIT ? OFFSET ?", [*args, limit, max(offset, 0)]).fetchall()
     return {"items": [storage.row_dict(r) for r in rows], "total": total, "vision_eligible": eligible}
 
-def adjacent_record(record_id: str, batch_id: str = "", status: str = "", discipline: str = "", quality: str = "",
-                     q: str = "", vision_state: constants.VisionFilter = ""):
+def adjacent_record(record_id: str, batch_id: str = "", status: str = "", discipline: str = "", subfield: str = "",
+                     quality: str = "", q: str = "", vision_state: constants.VisionFilter = ""):
     """Neighbors follow the review list order: newest first, then id ascending."""
-    filters = RecordFilters(batch_id=batch_id, status=status, discipline=discipline,
+    filters = RecordFilters(batch_id=batch_id, status=status, discipline=discipline, subfield=subfield,
                             quality=quality, q=q, vision_state=vision_state)
     clauses, args = _record_filters(filters)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""

@@ -70,6 +70,8 @@ ROUTES = [
     ('/batches/from-sources', 'POST', batches.create_source_batch, {}),
     ('/batches/{batch_id}/cancel', 'POST', batches.cancel_batch, {}),
     ('/batches/{batch_id}/resume', 'POST', batches.resume_batch, {}),
+    ('/batches/{batch_id}/archive', 'POST', batches.archive_batch, {}),
+    ('/batches/{batch_id}/unarchive', 'POST', batches.unarchive_batch, {}),
     ('/batches/{batch_id}', 'DELETE', batches.delete_batch, {}),
     ('/batches/{batch_id}/sources', 'GET', batches.batch_source_status, {}),
     ('/batches/{batch_id}/sources/retry', 'POST', batches.retry_sources, {}),

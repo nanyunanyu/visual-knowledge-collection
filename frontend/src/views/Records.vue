@@ -10,13 +10,27 @@ const router = useRouter();
 const data = ref<{items: Data[]; total: number; vision_eligible: number}>({ items: [], total: 0, vision_eligible: 0 });
 const loading = ref(false), q = ref(String(route.query.q || "")), status = ref(String(route.query.status || "")), visionFilter = ref(String(route.query.vision_state || "")), page = ref(1), pageSize = 50;
 const batchId = ref(String(route.query.batch_id || ""));
+const discipline = ref(String(route.query.discipline || ""));
+const subfield = ref(String(route.query.subfield || ""));
 const batches = ref<Data[]>([]);
+const categories = ref<Record<string, string[]>>({});
+const categoryOptions = computed(() => {
+  const names = Object.keys(categories.value);
+  return names.includes("待分类") ? names : [...names, "待分类"];
+});
+const subjectOptions = computed(() => {
+  if (discipline.value && categories.value[discipline.value]) return [...categories.value[discipline.value]];
+  if (discipline.value === "待分类") return ["待分类"];
+  const subjects = [...new Set(Object.values(categories.value).flat())];
+  return subjects.includes("待分类") ? subjects : [...subjects, "待分类"];
+});
 const table = ref<TableInstance>(), selected = ref<Data[]>([]), submitting = ref(false);
 const job = ref<ReviewVisionJob | null>(null), jobError = ref(""), stopping = ref(false);
 const jobRunning = computed(() => job.value?.status === "running");
 let listRequest = 0, jobRequest = 0, timer: number | undefined;
 const listPath = computed(() => props.qualityOnly ? "/quality" : "/records");
 const filters = computed(() => ({ batch_id: batchId.value || "", status: status.value || "", q: q.value.trim(),
+  discipline: discipline.value || "", subfield: subfield.value || "",
   quality: props.qualityOnly ? "review" : "", vision_state: props.qualityOnly ? "" : (visionFilter.value || "") }));
 const query = computed(() => `/records?${new URLSearchParams({ ...filters.value, limit: String(pageSize), offset: String((page.value - 1) * pageSize) })}`);
 function listQuery() {
@@ -24,11 +38,14 @@ function listQuery() {
   if (batchId.value) query.batch_id = batchId.value;
   if (status.value) query.status = status.value;
   if (q.value.trim()) query.q = q.value.trim();
+  if (discipline.value) query.discipline = discipline.value;
+  if (subfield.value) query.subfield = subfield.value;
   if (!props.qualityOnly && visionFilter.value) query.vision_state = visionFilter.value;
   return query;
 }
 function batchLabel(batch: Data) {
-  return batch.project_name && batch.project_name !== "未分组" ? `${batch.project_name} · ${batch.name}` : batch.name;
+  const name = batch.project_name && batch.project_name !== "未分组" ? `${batch.project_name} · ${batch.name}` : batch.name;
+  return batch.archived_at ? `已归档 · ${name}` : name;
 }
 async function load(background = false) {
   const request = ++listRequest;
@@ -96,11 +113,16 @@ async function stopVision() {
 function open(row: Data) {
   router.push({ path: `${listPath.value}/${encodeURIComponent(row.id)}`, query: listQuery() });
 }
-watch([batchId, status, q, visionFilter], () => {
+watch([discipline, categories], () => {
+  if (!Object.keys(categories.value).length || !subfield.value) return;
+  if (!subjectOptions.value.includes(subfield.value)) subfield.value = "";
+});
+watch([batchId, status, q, visionFilter, discipline, subfield], () => {
   if (route.path !== listPath.value) return;
   if (typeof batchId.value !== "string") { batchId.value = ""; return; }
   const next = listQuery();
-  const same = (["batch_id", "status", "q", "vision_state"] as const).every(key => String(route.query[key] || "") === (next[key] || ""));
+  const same = (["batch_id", "status", "q", "vision_state", "discipline", "subfield"] as const)
+    .every(key => String(route.query[key] || "") === (next[key] || ""));
   if (!same) router.replace({ path: listPath.value, query: next });
 });
 watch(() => route.query, () => {
@@ -109,10 +131,14 @@ watch(() => route.query, () => {
   const nextStatus = String(route.query.status || "");
   const nextVision = String(route.query.vision_state || "");
   const nextQ = String(route.query.q || "");
+  const nextDiscipline = String(route.query.discipline || "");
+  const nextSubfield = String(route.query.subfield || "");
   if (batchId.value !== nextBatch) batchId.value = nextBatch;
   if (status.value !== nextStatus) status.value = nextStatus;
   if (visionFilter.value !== nextVision) visionFilter.value = nextVision;
   if (q.value.trim() !== nextQ) q.value = nextQ;
+  if (discipline.value !== nextDiscipline) discipline.value = nextDiscipline;
+  if (subfield.value !== nextSubfield) subfield.value = nextSubfield;
 });
 watch(filters, () => { page.value = 1; }, { flush: "sync" });
 watch(query, () => { clearSelection(); void load(); }, { immediate: true });
@@ -124,8 +150,12 @@ function syncPolling() {
   }
 }
 onMounted(async () => {
-  try { batches.value = await api<Data[]>("/batches"); }
+  try { batches.value = await api<Data[]>("/batches?archived=all"); }
   catch (e) { ElMessage.error((e as Error).message); }
+  try {
+    const discovery = await api<{ categories?: Record<string, string[]> }>("/settings/discovery");
+    if (discovery.categories) categories.value = discovery.categories;
+  } catch (e) { ElMessage.error((e as Error).message); }
   const saved = sessionStorage.getItem("workbench.record-vision");
   if (!saved) return;
   try {
@@ -143,6 +173,12 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
     <div class="toolbar records-toolbar">
       <el-select v-model="batchId" filterable clearable placeholder="全部批次的审核记录" aria-label="批次审核记录" class="records-batch">
         <el-option v-for="batch in batches" :key="batch.id" :label="batchLabel(batch)" :value="batch.id" />
+      </el-select>
+      <el-select v-model="discipline" filterable clearable placeholder="全部大类" aria-label="学科大类" class="records-filter">
+        <el-option v-for="name in categoryOptions" :key="name" :label="name" :value="name" />
+      </el-select>
+      <el-select v-model="subfield" filterable clearable placeholder="全部学科" aria-label="学科" class="records-filter">
+        <el-option v-for="name in subjectOptions" :key="name" :label="name" :value="name" />
       </el-select>
       <el-input v-model="q" clearable aria-label="搜索记录" placeholder="搜索知识点、说明或文件名" class="records-search"/>
       <el-select v-model="status" clearable placeholder="全部审核状态" aria-label="审核状态" class="records-filter"><el-option label="待复核" value="pending"/><el-option label="已通过" value="approved"/><el-option label="已拒绝" value="rejected"/></el-select>

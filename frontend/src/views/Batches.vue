@@ -24,7 +24,7 @@ const invalidPasted = computed(() => pastedLines.value.filter(line => !line.url)
 const projectAssign = ref<"filter" | "batch">("filter");
 type Project = { id: string; name: string; batch_count: number };
 const ungrouped = "ungrouped";
-const projects = ref<Project[]>([]), projectFilter = ref(""), batchQuery = ref(""), statusFilter = ref("");
+const projects = ref<Project[]>([]), projectFilter = ref(""), batchQuery = ref(""), statusFilter = ref(""), archiveFilter = ref("0");
 const batchPage = ref(1), batchPageSize = 25;
 const batchProject = ref(ungrouped);
 const projectDialog = ref(false), manageProjects = ref(false), editingProject = ref<Project | null>(null), projectName = ref("");
@@ -36,7 +36,8 @@ const filteredRows = computed(() => {
     && (!query || [row.name, row.source_name].some(value => String(value || "").toLowerCase().includes(query))));
 });
 const pageRows = computed(() => filteredRows.value.slice((batchPage.value - 1) * batchPageSize, batchPage.value * batchPageSize));
-watch([projectFilter, statusFilter, batchQuery], () => { batchPage.value = 1; });
+watch([projectFilter, statusFilter, batchQuery, archiveFilter], () => { batchPage.value = 1; });
+watch(archiveFilter, () => { void load(); });
 watch(() => filteredRows.value.length, total => { batchPage.value = Math.min(batchPage.value, Math.max(1, Math.ceil(total / batchPageSize))); });
 const batchKind: Record<string, string> = { discovery: "自主探索", incremental: "增量采集", revalidate: "重新验证" };
 const selectedIds = computed(() => new Set(selected.value));
@@ -44,7 +45,9 @@ const validTarget = computed(() => Number.isSafeInteger(targetSources.value) && 
 async function load() {
   loading.value = true;
   try {
-    const [batches, groups] = await Promise.all([api<Data[]>("/batches"), api<Project[]>("/projects")]);
+    const [batches, groups] = await Promise.all([
+      api<Data[]>(`/batches?archived=${archiveFilter.value}`), api<Project[]>("/projects"),
+    ]);
     rows.value = batches;
     projects.value = groups;
   } catch (e) { ElMessage.error((e as Error).message); }
@@ -189,9 +192,28 @@ async function confirmResume(retryFailed: boolean) {
     await load();
   } catch (e) { ElMessage.error((e as Error).message); }
 }
+async function archiveBatch(row: Data) {
+  try {
+    await ElMessageBox.confirm(`归档「${row.name}」后，它会从当前批次列表中移出。记录仍可在图文审核中查看。`, "归档批次", { confirmButtonText: "归档", cancelButtonText: "取消" });
+  } catch { return; }
+  try {
+    await api(`/batches/${row.id}/archive`, { method: "POST" });
+    ElMessage.success("已归档批次");
+    await load();
+  } catch (e) { ElMessage.error((e as Error).message); }
+}
+async function unarchiveBatch(row: Data) {
+  try {
+    await api(`/batches/${row.id}/unarchive`, { method: "POST" });
+    ElMessage.success("已取消归档");
+    await load();
+  } catch (e) { ElMessage.error((e as Error).message); }
+}
 function batchAction(command: string, row: Data) {
   if (command === "cancel") void cancelBatch(row);
   else if (command === "resume") void resumeBatch(row);
+  else if (command === "archive") void archiveBatch(row);
+  else if (command === "unarchive") void unarchiveBatch(row);
   else if (command === "records") void router.push("/records?batch_id=" + row.id);
   else if (command === "export") void exportBatch(row);
   else if (command === "project") {
@@ -250,6 +272,10 @@ onMounted(async () => {
       <el-option v-for="status in ['queued', 'running', 'partial', 'completed_with_errors', 'no_images', 'completed', 'cancelled', 'imported']"
         :key="status" :label="statusText[status] || status" :value="status" />
     </el-select>
+    <el-select v-model="archiveFilter" aria-label="按归档筛选" class="status-filter">
+      <el-option label="当前批次" value="0" />
+      <el-option label="已归档" value="1" />
+    </el-select>
   </div>
   <el-table v-loading="loading" :data="pageRows" row-key="id" :empty-text="rows.length ? '没有符合筛选条件的批次' : '创建批次后可在此查看采集进度'">
     <el-table-column label="批次名称" min-width="180" show-overflow-tooltip>
@@ -267,7 +293,9 @@ onMounted(async () => {
           <el-button link type="primary">操作</el-button>
           <template #dropdown><el-dropdown-menu>
             <el-dropdown-item v-if="['queued','running'].includes(row.status)" command="cancel">取消</el-dropdown-item>
-            <el-dropdown-item v-if="row.status === 'cancelled'" command="resume">恢复</el-dropdown-item>
+            <el-dropdown-item v-if="row.status === 'cancelled' && !row.archived_at" command="resume">恢复</el-dropdown-item>
+            <el-dropdown-item v-if="!row.archived_at && !['queued','running'].includes(row.status)" command="archive">归档</el-dropdown-item>
+            <el-dropdown-item v-if="row.archived_at" command="unarchive">取消归档</el-dropdown-item>
             <el-dropdown-item command="project">移至项目</el-dropdown-item>
             <el-dropdown-item command="records">审核记录</el-dropdown-item>
             <el-dropdown-item command="export">导出</el-dropdown-item>

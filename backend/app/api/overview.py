@@ -23,7 +23,7 @@ def dashboard():
         quality_review = db.execute("SELECT COUNT(*) FROM records WHERE quality='review'").fetchone()[0]
         missing_license = db.execute("SELECT COUNT(*) FROM provenance WHERE verified=0 OR license=''").fetchone()[0]
         disciplines = db.execute("SELECT COUNT(DISTINCT discipline) FROM records").fetchone()[0]
-        recent = db.execute("SELECT id,name,status,created_at,source_name FROM batches ORDER BY created_at DESC LIMIT 8").fetchall()
+        recent = db.execute("SELECT id,name,status,created_at,source_name FROM batches WHERE archived_at='' ORDER BY created_at DESC LIMIT 8").fetchall()
         distribution = db.execute("SELECT discipline,COUNT(*) AS count FROM records GROUP BY discipline ORDER BY count DESC LIMIT 8").fetchall()
         model_calls, model_tokens = db.execute("SELECT COUNT(*),COALESCE(SUM(input_tokens+output_tokens),0) FROM model_usage").fetchone()
     return {"records": total, "batches": batches, "statuses": statuses,

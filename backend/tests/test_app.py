@@ -2686,6 +2686,73 @@ def test_adjacent_records_follow_review_list_order(isolated_collector_db):
     assert client.get("/api/v1/records/missing/adjacent").status_code == 404
 
 
+def test_records_filter_by_discipline_and_subfield(isolated_collector_db):
+    imported = client.post("/api/v1/import", files={"file": ("mix.zip", package([row("sci_math")]), "application/zip")})
+    assert imported.status_code == 200, imported.text
+    batch_id = imported.json()["id"]
+    with backend.db.connect() as db:
+        original = db.execute("SELECT * FROM records WHERE id='sci_math'").fetchone()
+        for record_id, discipline, subfield, digest in (
+            ("sci_physics", "科学", "物理学", "physics-digest"),
+            ("art_design", "艺术与设计", "设计", "design-digest"),
+        ):
+            db.execute("""INSERT INTO records(id,batch_id,file,stored_file,discipline,subfield,image_type,
+                knowledge_point,description,image_sha256,status,quality,quality_note,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (record_id, batch_id, original["file"], original["stored_file"], discipline, subfield,
+                 original["image_type"], original["knowledge_point"], original["description"], digest,
+                 "pending", original["quality"], original["quality_note"], original["created_at"], original["updated_at"]))
+            db.execute("INSERT INTO provenance(record_id) VALUES(?)", (record_id,))
+    science = client.get("/api/v1/records", params={"discipline": "科学"}).json()
+    assert {item["id"] for item in science["items"]} == {"sci_math", "sci_physics"}
+    design = client.get("/api/v1/records", params={"subfield": "设计"}).json()
+    assert [item["id"] for item in design["items"]] == ["art_design"]
+    physics = client.get("/api/v1/records", params={"discipline": "科学", "subfield": "物理学"}).json()
+    assert [item["id"] for item in physics["items"]] == ["sci_physics"]
+    neighbors = client.get("/api/v1/records/sci_math/adjacent", params={"discipline": "科学"}).json()
+    assert neighbors["total"] == 2 and neighbors["index"] == 1
+    categories = client.get("/api/v1/settings/discovery").json()["categories"]
+    assert "数学" in categories["科学"] and "设计" in categories["艺术与设计"]
+
+
+def test_batch_archive_hides_from_default_list_and_dashboard(isolated_collector_db):
+    imported = client.post("/api/v1/import", files={"file": ("archive.zip", package([row("arch_rec")]), "application/zip")})
+    assert imported.status_code == 200, imported.text
+    batch_id = imported.json()["id"]
+    project = client.post("/api/v1/projects", json={"name": "归档项目"}).json()
+    assert client.patch(f"/api/v1/batches/{batch_id}/project", json={"project_id": project["id"]}).status_code == 200
+    assert any(item["id"] == batch_id for item in client.get("/api/v1/batches").json())
+
+    archived = client.post(f"/api/v1/batches/{batch_id}/archive")
+    assert archived.status_code == 200 and archived.json()["archived"] is True
+    assert client.post(f"/api/v1/batches/{batch_id}/archive").status_code == 200
+    assert all(item["id"] != batch_id for item in client.get("/api/v1/batches").json())
+    hidden = client.get("/api/v1/batches", params={"archived": "1"}).json()
+    assert {item["id"] for item in hidden} == {batch_id} and hidden[0]["archived_at"]
+    assert all(item["id"] != batch_id for item in client.get("/api/v1/batches", params={"archived": "0"}).json())
+    assert any(item["id"] == batch_id for item in client.get("/api/v1/batches", params={"archived": "all"}).json())
+    assert all(item["id"] != batch_id for item in client.get("/api/v1/dashboard").json()["recent"])
+    groups = {item["id"]: item for item in client.get("/api/v1/projects").json()}
+    assert groups[project["id"]]["batch_count"] == 0
+
+    with backend.db.connect() as db:
+        db.execute("INSERT INTO batches(id,name,created_at,status) VALUES('running-batch','运行中',?,'running')",
+                   (backend.db.now(),))
+        db.execute("UPDATE batches SET status='cancelled' WHERE id=?", (batch_id,))
+    assert client.post("/api/v1/batches/running-batch/archive").status_code == 409
+    assert client.post(f"/api/v1/batches/{batch_id}/resume").status_code == 409
+    assert client.post(f"/api/v1/batches/{batch_id}/sources/retry", json={"all": True}).status_code == 409
+    assert client.get("/api/v1/batches", params={"archived": "maybe"}).status_code == 422
+
+    restored = client.post(f"/api/v1/batches/{batch_id}/unarchive")
+    assert restored.status_code == 200 and restored.json()["archived"] is False
+    assert client.post(f"/api/v1/batches/{batch_id}/unarchive").status_code == 200
+    listed = {item["id"]: item for item in client.get("/api/v1/batches").json()}
+    assert listed[batch_id]["archived_at"] == ""
+    groups = {item["id"]: item for item in client.get("/api/v1/projects").json()}
+    assert groups[project["id"]]["batch_count"] == 1
+
+
 def test_projects_migration_backfills_preexisting_batch():
     from alembic import command
     from alembic.config import Config
