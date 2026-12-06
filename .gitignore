@@ -1,5 +1,6 @@
 .DS_Store
 .env
+compose.override.yaml
 backend/.venv/
 backend/.env
 **/__pycache__/

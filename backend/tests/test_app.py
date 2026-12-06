@@ -2855,3 +2855,119 @@ def test_batch_retry_continues_a_registered_gallery_in_the_same_batch(isolated_c
     assert ready_row["source_id"] == "ready-src" and ready_row["status"] == "queued"
     assert alias_row["source_id"] == "owner-src" and alias_row["status"] == "queued"
     assert kinds == ["gallery_source", "gallery_source"]
+
+
+def test_prompt_settings_crud_validation_and_runtime_wiring(isolated_collector_db, monkeypatch):
+    initial = client.get("/api/v1/settings").json()["prompts"]
+    assert initial["custom_count"] == 0
+    assert [item["key"] for item in initial["items"]] == [
+        "dataset_criteria",
+        "vision_recognition",
+        "vision_generation",
+        "vision_expansion",
+        "discovery_search",
+        "script_author",
+    ]
+    assert all(not item["is_custom"] for item in initial["items"])
+
+    assert client.post("/api/v1/settings/prompts", json={"prompts": {"unknown_key": "abc"}}).status_code == 422
+    assert client.post("/api/v1/settings/prompts", json={"prompts": {"dataset_criteria": "   "}}).status_code == 422
+    assert client.post("/api/v1/settings/prompts", json={"prompts": {"dataset_criteria": "字" * 20001}}).status_code == 422
+    assert client.post("/api/v1/settings/prompts/reset", json={"key": "unknown_key"}).status_code == 422
+
+    saved = client.post(
+        "/api/v1/settings/prompts",
+        json={
+            "prompts": {
+                "dataset_criteria": "必须包含清晰坐标轴与单位标注，严禁带水印图片。",
+                "vision_recognition": "自定义初筛：标准={{dataset_criteria}}；学科={{subjects}}；提示={{context_label}}",
+                "vision_generation": "自定义生成：分类={{classification}}；来源={{context_label}}",
+                "vision_expansion": "自定义扩写（{{han_count}}字）：{{reason}}",
+                "discovery_search": "自定义探索指令：{{ledger_note}}",
+                "script_author": "自定义脚本工程师指令。",
+            }
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["custom_count"] == 6
+    assert all(item["is_custom"] for item in saved.json()["items"])
+
+    fetched = client.get("/api/v1/settings/prompts").json()
+    assert fetched["custom_count"] == 6
+
+    seen = []
+
+    def capture(_url, _key, _action, body, *, timeout):
+        text = body["input"][0]["content"][0]["text"]
+        seen.append(text)
+        if "自定义初筛" in text:
+            return _responses_result(VISION_RELATED)
+        if len([t for t in seen if "自定义生成" in t]) == 1:
+            return _responses_result({**VISION_ANNOTATION, "explanation": "过短内容。"})
+        return _responses_result(VISION_ANNOTATION)
+
+    monkeypatch.setattr(backend.vision.service, "model_settings", lambda: ("https://vision.example/v1", "k", "m"))
+    monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", capture)
+
+    rec = backend.vision.service._screen_image(
+        _png_bytes(),
+        {"subject": "数学", "topic": "{{subjects}}"},
+        backend.vision.service.model_settings(),
+        stage="recognition_sample",
+    )
+    assert rec["relevance"] == "related"
+    assert seen[0].startswith("自定义初筛：标准=必须包含清晰坐标轴与单位标注，严禁带水印图片。；学科=")
+    assert "数学" in seen[0] and '"topic": "{{subjects}}"' in seen[0]
+    assert seen[0].endswith('只返回 JSON：{"relevance":"related|unrelated|uncertain","reason":"...","subject":"...","image_type":"..."}')
+
+    gen = backend.vision.service._vision_call(
+        {"stored_file": "", "subject": "数学", "image_type": "统计图", "target_context": "{}"},
+        "generation",
+        backend.vision.service.model_settings(),
+        {},
+        image_bytes=_png_bytes(),
+    )
+    assert gen["knowledge_point"] == VISION_ANNOTATION["knowledge_point"]
+    assert seen[1].startswith('自定义生成：分类={"学科": "数学", "图像类型": "统计图"}')
+    assert "自定义扩写（4字）：解析正文不足 150 个汉字" in seen[2]
+    assert "上一稿：{" in seen[2]
+
+    search_prompts = []
+
+    def fake_search(prompt):
+        search_prompts.append(prompt)
+        return backend.collection.search.SearchResult([], [])
+
+    monkeypatch.setattr(backend.collection.search, "search", fake_search)
+    assert backend.collection.search._search_page("batch-prompt", "数学", "微积分", 1, allow_ledger=False) == []
+    assert search_prompts[0].startswith("自定义探索指令：不要返回已经登记在来源台账中的入口。")
+    payload = json.loads(search_prompts[0].split("\n")[-1])
+    assert payload["dataset_requirements"] == "必须包含清晰坐标轴与单位标注，严禁带水印图片。"
+
+    authored = backend.collection.script_author._build_prompt(
+        {"name": "示例来源", "url": "https://example.com", "disciplines": "数学", "image_types": "几何图", "acquisition": "公开", "notes": ""},
+        {"subject": "数学", "topic": "几何"},
+    )
+    assert authored.startswith("自定义脚本工程师指令。")
+    assert "def collect(ctx):" in authored
+    assert json.loads(authored.split("\n")[-1])["entry_url"] == "https://example.com"
+
+    single_reset = client.post("/api/v1/settings/prompts/reset", json={"key": "vision_recognition"})
+    assert single_reset.status_code == 200, single_reset.text
+    assert single_reset.json()["custom_count"] == 5
+    by_key = {item["key"]: item for item in single_reset.json()["items"]}
+    assert not by_key["vision_recognition"]["is_custom"]
+    assert by_key["vision_generation"]["is_custom"]
+
+    same_as_default = client.post(
+        "/api/v1/settings/prompts",
+        json={"prompts": {"dataset_criteria": backend.constants.DATASET_CRITERIA}},
+    )
+    assert same_as_default.status_code == 200
+    assert same_as_default.json()["custom_count"] == 4
+
+    all_reset = client.post("/api/v1/settings/prompts/reset")
+    assert all_reset.status_code == 200
+    assert all_reset.json()["custom_count"] == 0
+    assert all(not item["is_custom"] for item in all_reset.json()["items"])
+

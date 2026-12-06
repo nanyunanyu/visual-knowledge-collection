@@ -7,6 +7,23 @@ export type CollectorConfig = {
   custom_long_edge: number;
   custom_short_edge: number;
 };
+export type PromptPlaceholder = { token: string; label: string; suggested?: boolean };
+export type PromptItem = {
+  key: string;
+  group: "vision" | "agent";
+  title: string;
+  description: string;
+  value: string;
+  default: string;
+  is_custom: boolean;
+  placeholders: PromptPlaceholder[];
+  system_suffix: string;
+};
+export type PromptsConfig = {
+  items: PromptItem[];
+  custom_count: number;
+  max_length: number;
+};
 export const visionLabels = {
   recognition_pending: "待识别", recognition_running: "识图中", recognition_failed: "识别失败",
   generation_pending: "待生成", generation_running: "生成中", generation_failed: "生成失败",

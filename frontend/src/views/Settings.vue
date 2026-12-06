@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { ElMessage } from "element-plus";
-import { api, type CollectorConfig, type Data } from "../api";
+import { ElMessage, ElMessageBox } from "element-plus";
+import { api, type CollectorConfig, type Data, type PromptItem, type PromptPlaceholder, type PromptsConfig } from "../api";
 type Kind = "agent" | "vision";
 type Model = { id: string };
 type Action = "models" | "test" | "save";
@@ -19,6 +19,12 @@ const collector = ref<CollectorConfig>({
   custom_long_edge: 1280, custom_short_edge: 720,
 });
 const collectorSaving = ref(false);
+const promptItems = ref<PromptItem[]>([]);
+const promptDrafts = ref<Record<string, string>>({});
+const promptMaxLength = ref(20000);
+const promptGroup = ref<"vision" | "agent">("vision");
+const promptsSaving = ref(false);
+const promptError = ref("");
 const discovery = ref<Data | null>(null);
 const checkingSearch = ref(false);
 const savingSchedule = ref(false);
@@ -52,6 +58,34 @@ function applyProfile(kind: Kind, profile: Data) {
   if (state.value) state.value[kind] = profile;
   Object.assign(forms[kind].value, profile, {api_key: "", clear_api_key: false});
 }
+function applyPrompts(config?: PromptsConfig) {
+  if (!config) return;
+  promptItems.value = config.items;
+  promptMaxLength.value = config.max_length || 20000;
+  const nextDrafts: Record<string, string> = {};
+  for (const item of config.items) nextDrafts[item.key] = item.value;
+  promptDrafts.value = nextDrafts;
+  if (state.value) state.value.prompts = config;
+}
+const visiblePrompts = computed(() => promptItems.value.filter(item => item.group === promptGroup.value));
+const promptSavedCustomCount = computed(() => promptItems.value.filter(item => item.is_custom).length);
+const promptDirty = computed(() => promptItems.value.some(item => (promptDrafts.value[item.key] ?? "") !== item.value));
+const promptHasNonDefault = computed(() =>
+  promptItems.value.some(item => item.is_custom || (promptDrafts.value[item.key] ?? "").trim() !== item.default.trim()),
+);
+function promptDirtyItem(item: PromptItem) {
+  return (promptDrafts.value[item.key] ?? "") !== item.value;
+}
+function promptChangedFromDefault(item: PromptItem) {
+  return item.is_custom || (promptDrafts.value[item.key] ?? "").trim() !== item.default.trim();
+}
+function missingPlaceholders(item: PromptItem): PromptPlaceholder[] {
+  const text = promptDrafts.value[item.key] ?? "";
+  return item.placeholders.filter(placeholder => placeholder.suggested && !text.includes(placeholder.token));
+}
+function insertPlaceholder(key: string, token: string) {
+  promptDrafts.value[key] = `${promptDrafts.value[key] ?? ""}${token}`;
+}
 async function load() {
   loading.value = true;
   try {
@@ -61,6 +95,8 @@ async function load() {
     applyProfile("agent", loaded.agent);
     applyProfile("vision", loaded.vision);
     Object.assign(collector.value, loaded.collector || {});
+    applyPrompts(loaded.prompts);
+    promptError.value = "";
     error.value = "";
   } catch (e) {
     error.value = (e as Error).message;
@@ -153,10 +189,89 @@ async function saveCollector() {
     collectorSaving.value = false;
   }
 }
+async function savePrompts() {
+  promptError.value = "";
+  const payload: Record<string, string> = {};
+  for (const item of promptItems.value) {
+    const text = (promptDrafts.value[item.key] ?? "").trim();
+    if (!text) {
+      promptGroup.value = item.group;
+      promptError.value = `「${item.title}」不能为空`;
+      return;
+    }
+    if (text.length > promptMaxLength.value) {
+      promptGroup.value = item.group;
+      promptError.value = `「${item.title}」不能超过 ${promptMaxLength.value} 个字符`;
+      return;
+    }
+    payload[item.key] = text;
+  }
+  promptsSaving.value = true;
+  try {
+    const updated = await api<PromptsConfig>("/settings/prompts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompts: payload }),
+    });
+    applyPrompts(updated);
+    ElMessage.success("提示词配置已保存");
+  } catch (e) {
+    promptError.value = (e as Error).message;
+  } finally {
+    promptsSaving.value = false;
+  }
+}
+async function resetSinglePrompt(item: PromptItem) {
+  promptError.value = "";
+  if (!item.is_custom) {
+    promptDrafts.value[item.key] = item.default;
+    return;
+  }
+  promptsSaving.value = true;
+  try {
+    const updated = await api<PromptsConfig>("/settings/prompts/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: item.key }),
+    });
+    const preserved = { ...promptDrafts.value, [item.key]: item.default };
+    applyPrompts(updated);
+    for (const entry of updated.items) {
+      if (entry.key !== item.key && preserved[entry.key] !== undefined) promptDrafts.value[entry.key] = preserved[entry.key];
+    }
+    ElMessage.success(`「${item.title}」已恢复默认`);
+  } catch (e) {
+    promptError.value = (e as Error).message;
+  } finally {
+    promptsSaving.value = false;
+  }
+}
+async function resetAllPrompts() {
+  try {
+    await ElMessageBox.confirm("确定将全部提示词恢复为系统默认模板吗？未保存的编辑也会被重置。", "恢复默认提示词", {
+      type: "warning",
+      confirmButtonText: "恢复默认",
+      cancelButtonText: "取消",
+    });
+  } catch {
+    return;
+  }
+  promptError.value = "";
+  promptsSaving.value = true;
+  try {
+    const updated = await api<PromptsConfig>("/settings/prompts/reset", { method: "POST" });
+    applyPrompts(updated);
+    ElMessage.success("已恢复全部默认提示词");
+  } catch (e) {
+    promptError.value = (e as Error).message;
+  } finally {
+    promptsSaving.value = false;
+  }
+}
 onMounted(load);
 </script>
 <template>
-  <div class="page-heading"><div><h1>设置</h1><p>分别配置 Codex 主/子 Agent 与低成本视觉模型，密钥加密保存在本机。</p></div><el-button :loading="loading" :disabled="busy || collectorSaving" @click="load">重新加载</el-button></div>
+  <div class="page-heading"><div><h1>设置</h1><p>分别配置 Codex 主/子 Agent 与低成本视觉模型，密钥加密保存在本机。</p></div><el-button :loading="loading" :disabled="busy || collectorSaving || promptsSaving" @click="load">重新加载</el-button></div>
   <el-alert v-if="error" :title="error" type="error" :closable="false" />
   <el-alert v-if="state&&!state.codex_cli_available" title="当前未检测到 Codex CLI。如网关不支持直连函数调用兜底，请安装 Codex CLI 并重启后端。" type="warning" :closable="false" class="import-hint" />
   <el-alert v-if="state&&state.sandbox_configured&&!state.sandbox_available" title="脚本隔离沙箱服务当前不可用，请检查 script-sandbox 与 egress-proxy 容器状态。" type="warning" :closable="false" class="import-hint" />
@@ -223,6 +338,70 @@ onMounted(load);
     <el-form-item label="允许私网 / 本地镜像地址"><el-switch v-model="collector.allow_private_hosts"/><div class="field-help">默认关闭。仅在内网镜像或本地试点需要时开启。</div></el-form-item>
     <div class="toolbar"><el-button type="primary" :loading="collectorSaving" @click="saveCollector">保存采集策略</el-button></div></el-form>
   </section>
+  <section v-if="promptItems.length" class="panel provider-form">
+    <div class="section-heading">
+      <div>
+        <h2>提示词配置</h2>
+        <p>自定义视觉识图、知识点生成、自动扩写与采集探索提示词；保存后对后续新建任务与重新生成立即生效。</p>
+      </div>
+      <el-tag :type="promptSavedCustomCount ? 'primary' : 'info'">
+        {{ promptSavedCustomCount ? `已自定义 ${promptSavedCustomCount} 项` : "全部默认" }}
+      </el-tag>
+    </div>
+    <el-tabs v-model="promptGroup" class="prompt-tabs">
+      <el-tab-pane label="视觉识图与知识点" name="vision" />
+      <el-tab-pane label="探索与采集 Agent" name="agent" />
+    </el-tabs>
+    <el-alert v-if="promptError" :title="promptError" type="error" :closable="false" show-icon class="connection-error" />
+    <div v-for="item in visiblePrompts" :key="item.key" class="prompt-card">
+      <div class="prompt-card-head">
+        <div>
+          <div class="prompt-title-row">
+            <strong>{{ item.title }}</strong>
+            <el-tag v-if="item.is_custom" size="small" type="primary">已自定义</el-tag>
+            <el-tag v-if="promptDirtyItem(item)" size="small" type="warning">未保存</el-tag>
+          </div>
+          <p class="prompt-desc">{{ item.description }}</p>
+        </div>
+        <el-button size="small" :disabled="loading || promptsSaving || !promptChangedFromDefault(item)" @click="resetSinglePrompt(item)">
+          恢复默认
+        </el-button>
+      </div>
+      <div v-if="item.placeholders.length" class="placeholder-bar">
+        <span class="muted">点击插入变量：</span>
+        <el-tooltip v-for="placeholder in item.placeholders" :key="placeholder.token" :content="placeholder.label" placement="top">
+          <el-button size="small" plain :disabled="loading || promptsSaving" @click="insertPlaceholder(item.key, placeholder.token)">
+            {{ placeholder.token }}
+          </el-button>
+        </el-tooltip>
+      </div>
+      <el-input
+        v-model="promptDrafts[item.key]"
+        type="textarea"
+        :autosize="{ minRows: 4, maxRows: 12 }"
+        :maxlength="promptMaxLength"
+        show-word-limit
+        :disabled="loading || promptsSaving"
+      />
+      <el-alert
+        v-if="missingPlaceholders(item).length"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="prompt-warning"
+        :title="`建议保留变量 ${missingPlaceholders(item).map(p => p.token).join('、')}，避免影响上下文注入或学科匹配。`"
+      />
+      <div v-if="item.system_suffix" class="field-help prompt-suffix">{{ item.system_suffix }}</div>
+    </div>
+    <div class="toolbar">
+      <el-button type="primary" :loading="promptsSaving" :disabled="loading || !promptDirty" @click="savePrompts">
+        保存提示词
+      </el-button>
+      <el-button :disabled="loading || promptsSaving || !promptHasNonDefault" @click="resetAllPrompts">
+        全部恢复默认
+      </el-button>
+    </div>
+  </section>
   <el-alert title="模型生成的审核与知识点仅作为建议，记录仍保持待复核状态。许可和署名为可选的内部追溯，不作为导出条件。子 Agent 会在无密钥、隔离内网的沙箱中嗅探页面结构并生成采集脚本，试采通过后自动生效，不绕过登录、验证码或付费墙。" type="info" :closable="false" />
 </template>
 
@@ -235,4 +414,12 @@ onMounted(load);
 .collector-grid { display: flex; flex-wrap: wrap; column-gap: 24px; }
 .collector-grid .el-input-number { width: 144px; max-width: 100%; }
 .resolution-select { width: min(100%, 300px); }
+.prompt-tabs { margin-bottom: 8px; }
+.prompt-card { border: 1px solid var(--el-border-color-light); border-radius: 9px; padding: 16px; margin-bottom: 14px; }
+.prompt-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
+.prompt-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.prompt-desc { margin: 4px 0 0; font-size: 12px; }
+.placeholder-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.prompt-warning { margin-top: 10px; }
+.prompt-suffix { margin-top: 8px; }
 </style>

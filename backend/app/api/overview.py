@@ -2,6 +2,7 @@ import shutil
 
 from .. import config as config_store
 from .. import db as storage
+from .. import prompts
 from ..collection import sandbox, search
 
 def health():
@@ -13,7 +14,8 @@ def config():
             "codex_cli_available": shutil.which("codex") is not None,
             "sandbox_configured": sandbox.is_configured(),
             "sandbox_available": sandbox.is_available(),
-            "collector": config_store._collector_options(), "discovery": search.config()}
+            "collector": config_store._collector_options(), "discovery": search.config(),
+            "prompts": prompts.get_prompts()}
 
 def dashboard():
     with storage.connect() as db:

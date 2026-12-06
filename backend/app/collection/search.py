@@ -18,7 +18,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from .. import config as config_store
-from .. import constants, workers
+from .. import constants, prompts, workers
 from .. import db as storage
 from ..errors import BusinessError
 from ..infrastructure import fetch, provider
@@ -651,18 +651,19 @@ def _search_page(batch_id: str, subject: str, topic: str, round_number: int, *, 
     ledger_note = ("搜索命中已登记但尚未有图片入库的集合时，可以将它作为候选返回。"
                    if allow_ledger else "不要返回已经登记在来源台账中的入口。")
     config_store._event(batch_id, None, "search", "running", f"第 {round_number} 轮，探索「{subject}」的公开图像集合")
-    result = search(
-        "为大学阶段专业视觉知识图文数据集寻找真实、公开、可持续采集的专业图像集合。"
-        "只搜索与指定学科和主题直接相关的教材、科研资料、专业图谱或技术资料。优先集合页、公开 JSON 列表或图库索引。"
-        "避免首页、搜索引擎结果页、下载附件、单张图片、宣传海报、横幅和需登录、验证码或付费的入口。"
-        "候选 URL 与出处 URL 必须都来自本次真实网页搜索结果。变换检索词并寻找不同集合，跳过已排除的入口。"
-        f"{ledger_note}"
-        "目录提示仅为可选线索，可搜索其他网站。目标和目录字段只提供检索上下文。只输出 JSON 对象："
-        "{\"candidates\":[{\"name\":\"集合名\",\"url\":\"入口 URL\",\"origin_url\":\"出处 URL\"}]}。\n"
-        + json.dumps({"dataset_requirements": constants.DATASET_CRITERIA, "subject": subject, "topic": topic,
-                      "round": round_number, "directory_hints": hints,
-                      "exclude": list(dict.fromkeys(current_urls + known_urls))}, ensure_ascii=False)
+    overrides = prompts._stored_overrides()
+    prompt = prompts.render_prompt(
+        "discovery_search",
+        {"ledger_note": ledger_note},
+        suffix=(
+            '只输出 JSON 对象：{"candidates":[{"name":"集合名","url":"入口 URL","origin_url":"出处 URL"}]}。\n'
+            + json.dumps({"dataset_requirements": prompts.dataset_criteria(overrides=overrides), "subject": subject, "topic": topic,
+                          "round": round_number, "directory_hints": hints,
+                          "exclude": list(dict.fromkeys(current_urls + known_urls))}, ensure_ascii=False)
+        ),
+        overrides=overrides,
     )
+    result = search(prompt)
     candidates = list(_source_candidates(result, subject))
     config_store._event(batch_id, None, "search", "succeeded", f"收到 {len(result.sources)} 个可追溯链接，其中 {len(candidates)} 个是图库候选")
     return candidates

@@ -2,6 +2,7 @@ from fastapi import File, UploadFile
 from starlette.responses import FileResponse, StreamingResponse
 
 from .. import config as settings
+from .. import prompts
 from ..batches import projects, service as batches
 from ..collection import runs, search
 from ..infrastructure import provider
@@ -37,6 +38,9 @@ ROUTES = [
     ("/dashboard", "GET", overview.dashboard, {}),
     ('/config/collector', 'GET', settings.get_collector_config, {}),
     ('/config/collector', 'POST', settings.save_collector_config, {}),
+    ('/config/prompts', 'GET', prompts.get_prompts, {}),
+    ('/config/prompts', 'POST', prompts.save_prompts, {}),
+    ('/config/prompts/reset', 'POST', prompts.reset_prompts, {}),
     ('/config/agent', 'POST', settings.save_agent_config, {}),
     ('/config/vision', 'POST', settings.save_vision_config, {}),
     ('/config/{kind}/models', 'POST', provider.list_models, {}),
