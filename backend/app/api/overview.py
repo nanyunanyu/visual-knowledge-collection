@@ -11,6 +11,7 @@ def health():
 
 def config():
     return {"agent": config_store._public_profile("agent"), "vision": config_store._public_profile("vision"),
+            "audit": config_store._public_profile("audit"),
             "codex_cli_available": shutil.which("codex") is not None,
             "sandbox_configured": sandbox.is_configured(),
             "sandbox_available": sandbox.is_available(),

@@ -82,6 +82,8 @@ VISION_AUTO_ELIGIBLE = """v.automatic=1 AND r.status='pending' AND r.quality!='r
 VISION_STATE = f"""CASE
     WHEN v.active_stage!='' THEN v.active_stage || '_running'
     WHEN v.relevance IN ('unrelated','uncertain') THEN v.relevance
+    WHEN v.generation='succeeded' AND v.audit_status='failed' THEN 'audit_failed'
+    WHEN v.generation='succeeded' AND v.audit_status='blocked' THEN 'audit_blocked'
     WHEN v.generation='succeeded' THEN 'generated'
     WHEN ({LEGACY_RECHECK_ELIGIBLE}) AND v.relevance='failed' THEN 'recognition_failed'
     WHEN ({LEGACY_RECHECK_ELIGIBLE}) AND v.generation='failed' THEN 'generation_failed'
@@ -89,17 +91,35 @@ VISION_STATE = f"""CASE
     WHEN v.relevance='failed' THEN 'recognition_failed'
     WHEN v.generation='failed' THEN 'generation_failed'
     WHEN v.relevance='related' THEN 'generation_pending'
-    WHEN v.record_id IS NOT NULL THEN 'recognition_pending'
+    WHEN v.audit_status='failed' THEN 'audit_failed'
+    WHEN v.audit_status='blocked' THEN 'audit_blocked'
+    WHEN v.audit_status='passed' THEN 'audit_passed'
+    WHEN v.record_id IS NOT NULL AND (v.automatic=1 OR v.relevance!='pending' OR v.generation!='pending') THEN 'recognition_pending'
     ELSE 'not_applicable' END"""
 
 VisionFilter = Literal["", "retryable", "failed", "recognition_pending", "recognition_running", "recognition_failed",
-                       "generation_pending", "generation_running", "generation_failed", "generated", "unrelated",
-                       "uncertain", "not_applicable"]
+                       "generation_pending", "generation_running", "generation_failed",
+                       "audit_running", "audit_blocked", "audit_failed", "audit_passed",
+                       "generated", "unrelated", "uncertain", "not_applicable"]
 
-VISION_RETRYABLE_STATES = ("recognition_pending", "recognition_failed", "generation_pending", "generation_failed")
+VISION_RETRYABLE_STATES = ("recognition_pending", "recognition_failed", "generation_pending", "generation_failed", "audit_failed")
+
+AUDIT_STATUS = """CASE
+    WHEN v.active_stage='audit' THEN 'running'
+    WHEN v.audit_status='failed' THEN 'failed'
+    WHEN v.audit_target='record' AND v.audit_status IN ('passed','blocked') THEN v.audit_status
+    ELSE 'pending' END"""
+
+AuditFilter = Literal["", "pending", "running", "passed", "blocked", "failed"]
 
 REVIEW_VISION_ELIGIBLE = f"""({VISION_AUTO_ELIGIBLE} AND v.active_stage=''
-    AND v.relevance IN ('pending','failed','related') AND v.generation!='succeeded'
+    AND ((v.relevance IN ('pending','failed','related') AND v.generation!='succeeded')
+        OR (v.relevance='related' AND v.generation='succeeded' AND v.audit_status IN ('pending','failed')))
     AND EXISTS (SELECT 1 FROM batches b WHERE b.id=r.batch_id AND b.status IN ('completed','completed_with_errors','cancelled'))
     AND NOT EXISTS (SELECT 1 FROM batch_sources bs WHERE bs.batch_id=r.batch_id AND bs.status IN ('running','queued'))
+    AND NOT EXISTS (SELECT 1 FROM batch_vision_jobs j WHERE j.batch_id=r.batch_id AND j.status='running'))"""
+
+REVIEW_AUDIT_ELIGIBLE = """(r.quality!='reject'
+    AND TRIM(r.knowledge_point)!='' AND r.knowledge_point!='待生成' AND TRIM(r.description)!=''
+    AND COALESCE(v.active_stage,'')=''
     AND NOT EXISTS (SELECT 1 FROM batch_vision_jobs j WHERE j.batch_id=r.batch_id AND j.status='running'))"""

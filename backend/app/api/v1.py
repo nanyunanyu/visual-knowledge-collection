@@ -106,6 +106,11 @@ def generate(record_id: str):
     return {"job_id": vision.submit_single_vision(record_id), "status": "queued"}
 
 
+@router.post("/records/{record_id}/audit", status_code=202)
+def audit(record_id: str):
+    return {"job_id": vision.submit_single_audit(record_id), "status": "queued"}
+
+
 @router.post("/records/vision/jobs", status_code=202)
 def review_vision(payload: records.ReviewVisionInput):
     return _queued(vision.start_review_vision, payload)
@@ -148,7 +153,7 @@ def cancel_job(job_id: str):
     if job["status"] not in repository.ACTIVE:
         raise BusinessError(409, "任务已结束")
     kind = job["kind"]
-    if kind in {"vision_single", "vision_auto"}:
+    if kind in {"vision_single", "vision_auto", "vision_audit_single"}:
         with db.connect() as connection:
             if not repository.cancel(connection, job_id):
                 raise BusinessError(409, "单张图片的模型请求已开始")

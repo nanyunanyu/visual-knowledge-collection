@@ -118,15 +118,20 @@ def test_generate_accepts_structured_model_response(monkeypatch):
     monkeypatch.setenv("VISION_MODEL", "test-vision")
     monkeypatch.setenv("VISION_API_BASE_URL", "https://example.invalid/v1")
 
-    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=[_vision_response(VISION_RELATED, 100, 20),
-                                                     _vision_response(VISION_ANNOTATION, 201, 44)]):
+    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=[
+        _vision_response(VISION_RELATED, 100, 20),
+        _vision_response(VISION_ANNOTATION, 201, 44),
+        _vision_response(VISION_AUDIT_PASS, 50, 15),
+    ]):
         result = client.post("/api/records/ai_test/generate")
     assert result.status_code == 200, result.text
     assert result.json()["vision_state"] == "generated"
+    assert result.json()["suggestion_audit_status"] == "passed"
+    assert result.json()["audit_status"] == "pending"
     assert result.json()["suggestion"]["knowledge_point"] == VISION_ANNOTATION["knowledge_point"]
     assert not result.json()["applied"]
     assert client.get("/api/records/ai_test").json()["knowledge_point"] == row()["knowledge_point"]
-    assert client.get("/api/dashboard").json()["model_tokens"] == 365
+    assert client.get("/api/dashboard").json()["model_tokens"] == 430
 
 
 def test_import_source_workbook_registers_candidate_sources():
@@ -751,6 +756,13 @@ VISION_ANNOTATION = {
     "explanation": "横纵轴的交点同时处在两条轴的零刻度处，因此只有这个位置的横坐标和纵坐标都为零。对图中其他网格交点，可以沿竖直网格线投影到横轴读取横坐标，沿水平网格线投影到纵轴读取纵坐标。这样读到的两个值按先横后纵的约定组成有序数对，它们分别描述点沿两条垂直方向相对原点的位移。同一竖直网格线上的点具有相同横坐标，若位于不同的水平网格线则具有不同纵坐标，因此只看其中一次投影不足以确定点的位置。",
     "evidence_anchors": ["横纵轴的交点", "竖直网格线"],
 }
+VISION_AUDIT_PASS = {"passed": True, "blocking_issues": [], "summary": "知识点严谨且可从图中直接推出，无阻断项。", "fix_instruction": ""}
+VISION_AUDIT_BLOCK = {
+    "passed": False,
+    "blocking_issues": [{"category": "过度推理", "detail": "文中声称了图中未标注的背景信息"}],
+    "summary": "存在脱离图像的过度推理",
+    "fix_instruction": "删去图中未标注的背景推断，仅保留由坐标轴和网格线可直接推出的内容。",
+}
 
 
 @pytest.fixture
@@ -811,7 +823,11 @@ def test_vision_gates_generation_and_preserves_local_check(isolated_collector_db
         image = base64.b64decode(content[1]["image_url"].split(",", 1)[1])
         with Image.open(io.BytesIO(image)) as preview:
             calls.append((payload, max(preview.size)))
-        return _vision_response({**VISION_RELATED, "relevance": relevance} if len(calls) == 1 else VISION_ANNOTATION)
+        if len(calls) == 1:
+            return _vision_response({**VISION_RELATED, "relevance": relevance})
+        if len(calls) == 2:
+            return _vision_response(VISION_ANNOTATION)
+        return _vision_response(VISION_AUDIT_PASS)
 
     monkeypatch.setattr(backend.infrastructure.provider, "urlopen", respond)
     with patch.object(backend.workers.threading, "Thread", RunVisionNow):
@@ -823,22 +839,26 @@ def test_vision_gates_generation_and_preserves_local_check(isolated_collector_db
     assert vision["job"]["processed"] == vision["job"]["total"] == 1
     assert calls[0][1] == 1024 and calls[0][0]["max_output_tokens"] == 16384 and calls[0][0]["reasoning"] == {"effort": "high"}
     if relevance == "related":
-        assert len(calls) == 2 and calls[1][1] == 1600
+        assert len(calls) == 3 and calls[1][1] == 1600 and calls[2][1] == 1600
         assert vision["counts"] == {"generated": 1}
         assert (record["discipline"], record["subfield"], record["image_type"]) == ("科学", "数学", "统计图")
         assert record["knowledge_point"] == VISION_ANNOTATION["knowledge_point"]
+        assert record["audit_status"] == "passed"
     else:
         assert len(calls) == 1 and vision["counts"] == {relevance: 1}
         assert record["knowledge_point"] == "待生成"
     assert (backend.db.IMAGE_DIR / "vision-image.png").is_file()
 
 
-@pytest.mark.parametrize("stage", ["recognition", "generation"])
+@pytest.mark.parametrize("stage", ["recognition", "generation", "audit"])
 def test_vision_retry_only_repeats_failed_stage(isolated_collector_db, vision_provider, stage, monkeypatch):
     monkeypatch.setattr(backend.vision.service.time, "sleep", lambda *_: None)
     _collected_vision_record()
     failure = HTTPError("https://example.invalid/v1/chat/completions", 429, "limited", {}, None)
-    responses = ([] if stage == "recognition" else [_vision_response(VISION_RELATED)]) + [failure, failure]
+    prefix = ([] if stage == "recognition" else [_vision_response(VISION_RELATED)]) + (
+        [_vision_response(VISION_ANNOTATION)] if stage == "audit" else []
+    )
+    responses = prefix + [failure, failure]
     with patch.object(backend.infrastructure.provider, "urlopen", side_effect=responses) as model, \
          patch.object(backend.workers.threading, "Thread", RunVisionNow):
         assert client.post("/api/batches/vision-batch/vision/retry").status_code == 202
@@ -847,16 +867,21 @@ def test_vision_retry_only_repeats_failed_stage(isolated_collector_db, vision_pr
     assert result["status"] == "completed"
     assert result["vision"]["counts"] == {f"{stage}_failed": 1}
     assert "HTTP 429" in result["vision"]["failures"][0]["error"]
-    responses = ([] if stage == "generation" else [_vision_response(VISION_RELATED)]) + [_vision_response(VISION_ANNOTATION)]
-    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=responses) as model, \
+    if stage == "recognition":
+        retry_responses = [_vision_response(VISION_RELATED), _vision_response(VISION_ANNOTATION), _vision_response(VISION_AUDIT_PASS)]
+    elif stage == "generation":
+        retry_responses = [_vision_response(VISION_ANNOTATION), _vision_response(VISION_AUDIT_PASS)]
+    else:
+        retry_responses = [_vision_response(VISION_AUDIT_PASS)]
+    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=retry_responses) as model, \
          patch.object(backend.workers.threading, "Thread", RunVisionNow), \
          patch.object(backend.infrastructure.fetch, "_bounded_fetch", side_effect=AssertionError("retry must not download")):
         assert client.post("/api/batches/vision-batch/vision/retry").status_code == 202
-    assert model.call_count == len(responses)
+    assert model.call_count == len(retry_responses)
     with backend.db.connect() as db:
         attempts = [tuple(attempt) for attempt in db.execute("SELECT stage,status FROM model_usage ORDER BY id")]
-    expected = [("recognition", "succeeded"), ("generation", "succeeded")]
-    expected.insert(0 if stage == "recognition" else 1, (stage, "failed"))
+    expected = [("recognition", "succeeded"), ("generation", "succeeded"), ("audit", "succeeded")]
+    expected.insert({"recognition": 0, "generation": 1, "audit": 2}[stage], (stage, "failed"))
     assert attempts == expected
     assert client.post("/api/batches/vision-batch/vision/retry").status_code == 409
 
@@ -1003,15 +1028,20 @@ def test_record_vision_filter_and_bulk_process_across_pages(isolated_collector_d
     with patch.object(backend.infrastructure.provider, "urlopen") as provider:
         assert client.post("/api/records/vision/jobs", json={"filters": {"vision_state": "failed"}, "max_count": 1}).status_code == 409
     provider.assert_not_called()
-    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=[_vision_response(VISION_RELATED), _vision_response(VISION_ANNOTATION),
-                                                     _vision_response(VISION_ANNOTATION)]) as provider, \
+    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=[
+        _vision_response(VISION_RELATED),
+        _vision_response(VISION_ANNOTATION),
+        _vision_response(VISION_AUDIT_PASS),
+        _vision_response(VISION_ANNOTATION),
+        _vision_response(VISION_AUDIT_PASS),
+    ]) as provider, \
          patch.object(backend.workers.threading, "Thread", RunVisionNow):
         response = client.post("/api/records/vision/jobs", json={"filters": {"vision_state": "failed"}, "max_count": 2})
     assert response.status_code == 202 and response.json()["total"] == 2
-    assert provider.call_count == 3
+    assert provider.call_count == 5
     job = client.get("/api/records/vision/job").json()["job"]
     assert job["id"] == response.json()["id"] and job["status"] == "completed"
-    assert job["generated"] == job["processed"] == 2
+    assert job["generated"] == job["processed"] == job["audit_passed"] == 2
     assert client.get("/api/records", params={"vision_state": "failed"}).json()["total"] == 0
     assert client.get("/api/records/d-pending").json()["vision_state"] == "recognition_pending"
 
@@ -1525,16 +1555,17 @@ def test_explicit_recheck_only_updates_eligible_old_collection_records(isolated_
 
     image = backend.db.IMAGE_DIR / "legacy-bad.png"
     original = image.read_bytes()
-    outputs = [{**VISION_RELATED, "relevance": "unrelated"}, VISION_RELATED, VISION_ANNOTATION]
+    outputs = [{**VISION_RELATED, "relevance": "unrelated"}, VISION_RELATED, VISION_ANNOTATION, VISION_AUDIT_PASS]
     with patch.object(backend.infrastructure.provider, "urlopen", side_effect=[_vision_response(output) for output in outputs]) as model, \
          patch.object(backend.workers.threading, "Thread", RunVisionNow):
         result = client.post(f"/api/batches/{batch_id}/vision/recheck")
-    assert result.status_code == 202 and result.json()["total"] == 2 and model.call_count == 3
+    assert result.status_code == 202 and result.json()["total"] == 2 and model.call_count == 4
     details = client.get(f"/api/batches/{batch_id}/sources").json()["vision"]
     assert details["job"]["kind"] == "recheck" and details["job"]["processed"] == 2 and not details["can_recheck"]
     assert client.get("/api/records/legacy-bad").json()["vision_state"] == "unrelated" and image.read_bytes() == original
     updated = client.get("/api/records/legacy-good").json()
     assert updated["status"] == "pending" and updated["knowledge_point"] == VISION_ANNOTATION["knowledge_point"]
+    assert updated["audit_status"] == "passed"
     assert updated["description"].startswith("图像依据：") and "知识解析：" in updated["description"]
     assert client.get("/api/records/legacy-edited").json()["knowledge_point"] == "旧模型产出"
     assert client.get("/api/records/legacy-reviewed").json()["knowledge_point"] == "旧模型产出"
@@ -1757,6 +1788,8 @@ def test_generation_prompt_asks_for_one_grounded_knowledge_point(isolated_collec
     assert "一个明确的主知识点" in prompt
     assert "结构、符号、数值、单位、标记或位置关系" in prompt
     assert "不要写与画面无关的通用教学话术" in prompt
+    assert "过度推理" in prompt
+    assert "supported=false" in prompt
     assert "不少于 150 个汉字" in prompt
     assert result["knowledge_point"] == VISION_ANNOTATION["knowledge_point"]
 
@@ -2865,6 +2898,8 @@ def test_prompt_settings_crud_validation_and_runtime_wiring(isolated_collector_d
         "vision_recognition",
         "vision_generation",
         "vision_expansion",
+        "vision_audit",
+        "vision_audit_fix",
         "discovery_search",
         "script_author",
     ]
@@ -2883,17 +2918,19 @@ def test_prompt_settings_crud_validation_and_runtime_wiring(isolated_collector_d
                 "vision_recognition": "自定义初筛：标准={{dataset_criteria}}；学科={{subjects}}；提示={{context_label}}",
                 "vision_generation": "自定义生成：分类={{classification}}；来源={{context_label}}",
                 "vision_expansion": "自定义扩写（{{han_count}}字）：{{reason}}",
+                "vision_audit": "自定义审核：分类={{classification}}；内容={{annotation}}；提示={{context_label}}",
+                "vision_audit_fix": "自定义修正：阻断={{blocking_issues}}；建议={{fix_instruction}}",
                 "discovery_search": "自定义探索指令：{{ledger_note}}",
                 "script_author": "自定义脚本工程师指令。",
             }
         },
     )
     assert saved.status_code == 200, saved.text
-    assert saved.json()["custom_count"] == 6
+    assert saved.json()["custom_count"] == 8
     assert all(item["is_custom"] for item in saved.json()["items"])
 
     fetched = client.get("/api/v1/settings/prompts").json()
-    assert fetched["custom_count"] == 6
+    assert fetched["custom_count"] == 8
 
     seen = []
 
@@ -2902,11 +2939,14 @@ def test_prompt_settings_crud_validation_and_runtime_wiring(isolated_collector_d
         seen.append(text)
         if "自定义初筛" in text:
             return _responses_result(VISION_RELATED)
+        if "自定义审核" in text:
+            return _responses_result(VISION_AUDIT_PASS)
         if len([t for t in seen if "自定义生成" in t]) == 1:
             return _responses_result({**VISION_ANNOTATION, "explanation": "过短内容。"})
         return _responses_result(VISION_ANNOTATION)
 
     monkeypatch.setattr(backend.vision.service, "model_settings", lambda: ("https://vision.example/v1", "k", "m"))
+    monkeypatch.setattr(backend.vision.service, "audit_model_settings", lambda: ("https://audit.example/v1", "ak", "am", "high"))
     monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", capture)
 
     rec = backend.vision.service._screen_image(
@@ -2932,6 +2972,31 @@ def test_prompt_settings_crud_validation_and_runtime_wiring(isolated_collector_d
     assert "自定义扩写（4字）：解析正文不足 150 个汉字" in seen[2]
     assert "上一稿：{" in seen[2]
 
+    audited = backend.vision.service._audit_call(
+        {"stored_file": "", "target_context": "{}"},
+        gen,
+        backend.vision.service.audit_model_settings(),
+        {},
+        image_bytes=_png_bytes(),
+    )
+    assert audited["passed"] is True
+    assert seen[3].startswith('自定义审核：分类={"大类": "科学", "学科": "数学", "图像类型": "统计图"}')
+
+    fixed = backend.vision.service._vision_call(
+        {"stored_file": "", "subject": "数学", "image_type": "统计图", "target_context": "{}"},
+        "audit_fix",
+        backend.vision.service.model_settings(),
+        {},
+        image_bytes=_png_bytes(),
+        fix_context={
+            "draft": {"knowledge_point": "旧知识点", "description": "旧内容"},
+            "blocking_issues": [{"category": "过度推理", "detail": "补充了未画出内容"}],
+            "fix_instruction": "删去未画出内容",
+        },
+    )
+    assert fixed["knowledge_point"] == VISION_ANNOTATION["knowledge_point"]
+    assert "自定义修正：阻断=- [过度推理] 补充了未画出内容；建议=删去未画出内容" in seen[4]
+
     search_prompts = []
 
     def fake_search(prompt):
@@ -2954,7 +3019,7 @@ def test_prompt_settings_crud_validation_and_runtime_wiring(isolated_collector_d
 
     single_reset = client.post("/api/v1/settings/prompts/reset", json={"key": "vision_recognition"})
     assert single_reset.status_code == 200, single_reset.text
-    assert single_reset.json()["custom_count"] == 5
+    assert single_reset.json()["custom_count"] == 7
     by_key = {item["key"]: item for item in single_reset.json()["items"]}
     assert not by_key["vision_recognition"]["is_custom"]
     assert by_key["vision_generation"]["is_custom"]
@@ -2964,10 +3029,171 @@ def test_prompt_settings_crud_validation_and_runtime_wiring(isolated_collector_d
         json={"prompts": {"dataset_criteria": backend.constants.DATASET_CRITERIA}},
     )
     assert same_as_default.status_code == 200
-    assert same_as_default.json()["custom_count"] == 4
+    assert same_as_default.json()["custom_count"] == 6
 
     all_reset = client.post("/api/v1/settings/prompts/reset")
     assert all_reset.status_code == 200
     assert all_reset.json()["custom_count"] == 0
     assert all(not item["is_custom"] for item in all_reset.json()["items"])
+
+
+def test_audit_blocks_then_autofixes_once_and_passes(isolated_collector_db, vision_provider):
+    _collected_vision_record()
+    fixed_annotation = {**VISION_ANNOTATION, "knowledge_point": "修正后的坐标平面原点判读"}
+    prompts_seen = []
+
+    def respond(request, **_kwargs):
+        payload = json.loads(request.data)
+        prompts_seen.append(payload["input"][0]["content"][0]["text"])
+        idx = len(prompts_seen)
+        if idx == 1:
+            return _vision_response(VISION_RELATED)
+        if idx == 2:
+            return _vision_response({**VISION_ANNOTATION, "image_issue": "图中横轴末刻度字样拼写有误，已指出"})
+        if idx == 3:
+            return _vision_response(VISION_AUDIT_BLOCK)
+        if idx == 4:
+            return _vision_response(fixed_annotation)
+        return _vision_response(VISION_AUDIT_PASS)
+
+    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=respond), \
+         patch.object(backend.workers.threading, "Thread", RunVisionNow):
+        assert client.post("/api/batches/vision-batch/vision/retry").status_code == 202
+
+    assert len(prompts_seen) == 5
+    assert "过度推理" in prompts_seen[3] and "删去图中未标注的背景推断" in prompts_seen[3]
+    detail = client.get("/api/records/vision-image").json()
+    assert detail["vision_state"] == "generated"
+    assert detail["audit_status"] == "passed"
+    assert detail["audit_attempts"] == 2
+    assert detail["knowledge_point"] == fixed_annotation["knowledge_point"]
+    with backend.db.connect() as db:
+        stages = [r[0] for r in db.execute("SELECT stage FROM model_usage ORDER BY id")]
+    assert stages == ["recognition", "generation", "audit", "audit_fix", "audit"]
+
+
+def test_audit_persistent_block_retains_content_and_marks_blocked(isolated_collector_db, vision_provider):
+    _collected_vision_record()
+    fixed_annotation = {**VISION_ANNOTATION, "knowledge_point": "二次修正仍存疑的知识点"}
+
+    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=[
+        _vision_response(VISION_RELATED),
+        _vision_response(VISION_ANNOTATION),
+        _vision_response(VISION_AUDIT_BLOCK),
+        _vision_response(fixed_annotation),
+        _vision_response(VISION_AUDIT_BLOCK),
+    ]) as model, patch.object(backend.workers.threading, "Thread", RunVisionNow):
+        assert client.post("/api/batches/vision-batch/vision/retry").status_code == 202
+
+    assert model.call_count == 5
+    detail = client.get("/api/records/vision-image").json()
+    assert detail["vision_state"] == "audit_blocked"
+    assert detail["audit_status"] == "blocked"
+    assert detail["audit_attempts"] == 2
+    assert detail["knowledge_point"] == fixed_annotation["knowledge_point"]
+    assert detail["audit_issues"][0]["category"] == "过度推理"
+    assert "删去图中未标注的背景推断" in detail["audit_fix_instruction"]
+    assert not client.get("/api/batches/vision-batch/sources").json()["vision"]["can_retry"]
+    blocked_list = client.get("/api/records", params={"audit_status": "blocked"}).json()
+    assert blocked_list["total"] == 1 and blocked_list["items"][0]["id"] == "vision-image"
+
+
+def test_standalone_audit_on_imported_and_edited_records_and_invalidation(isolated_collector_db, vision_provider):
+    imported = client.post("/api/v1/import", files={"file": ("imp.zip", package([row("imp-1")]), "application/zip")})
+    assert imported.status_code == 200
+    initial_list = client.get("/api/records", params={"audit_status": "pending"}).json()
+    assert initial_list["total"] == 1 and initial_list["audit_eligible"] == 1
+
+    with patch.object(backend.infrastructure.provider, "urlopen", return_value=_vision_response(VISION_AUDIT_BLOCK)) as model:
+        res = client.post("/api/records/imp-1/audit")
+    assert res.status_code == 200, res.text
+    assert model.call_count == 1
+    assert res.json()["audit_status"] == "blocked"
+    detail = client.get("/api/records/imp-1").json()
+    assert detail["knowledge_point"] == row()["knowledge_point"]
+    assert detail["audit_status"] == "blocked"
+    assert detail["vision_state"] == "audit_blocked"
+
+    edited = client.patch("/api/records/imp-1", json={
+        "discipline": "科学", "subfield": "数学", "image_type": "统计图",
+        "knowledge_point": "人工修正后的严谨知识点",
+        "description": "图像依据：横轴和纵轴有明确刻度与坐标网格。\n知识解析：" + "由图中横纵坐标轴和网格投影可以直接确定有序数对与点位对应关系。" * 4,
+    })
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["audit_status"] == "pending"
+    assert edited.json()["audit_issues"] == []
+
+    with patch.object(backend.infrastructure.provider, "urlopen", return_value=_vision_response(VISION_AUDIT_PASS)) as model, \
+         patch.object(backend.workers.threading, "Thread", RunVisionNow):
+        batch_audit = client.post("/api/v1/records/vision/jobs", json={"record_ids": ["imp-1"], "mode": "audit"})
+    assert batch_audit.status_code == 202, batch_audit.text
+    assert model.call_count == 1
+    job = client.get("/api/records/vision/job").json()["job"]
+    assert job["kind"] == "audit" and job["audit_passed"] == 1 and job["audit_blocked"] == 0
+    assert client.get("/api/records/imp-1").json()["audit_status"] == "passed"
+
+
+def test_audit_model_settings_fallback_and_independent_override(isolated_collector_db, monkeypatch):
+    assert client.post("/api/v1/settings/vision", json={
+        "base_url": "https://vision.example/v1", "api_key": "vision-secret", "model": "vision-fast", "reasoning_effort": "medium",
+    }).status_code == 200
+    cfg = client.get("/api/v1/settings").json()["audit"]
+    assert cfg["using_vision_fallback"] is True
+    assert cfg["configured"] is True
+    assert cfg["effective_model"] == "vision-fast"
+    assert cfg["effective_base_url"] == "https://vision.example/v1"
+    assert cfg["effective_reasoning_effort"] == "medium"
+
+    saved = client.post("/api/v1/settings/audit", json={
+        "base_url": "https://audit.example/v1", "api_key": "audit-secret", "model": "audit-strong", "reasoning_effort": "xhigh",
+    })
+    assert saved.status_code == 200, saved.text
+    assert "audit-secret" not in saved.text
+    assert saved.json()["using_vision_fallback"] is False
+    assert saved.json()["effective_model"] == "audit-strong"
+    assert saved.json()["effective_reasoning_effort"] == "xhigh"
+    assert backend.vision.service.audit_model_settings() == ("https://audit.example/v1", "audit-secret", "audit-strong", "xhigh")
+
+    captured = []
+
+    def respond(url, key, action, body, *, timeout=None):
+        captured.append((url, key, action, body))
+        return _responses_result("white")
+
+    monkeypatch.setattr(backend.infrastructure.provider, "_provider_request", respond)
+    checked_audit = client.post("/api/v1/settings/audit/test", json={"base_url": "https://audit.example/v1", "api_key": "", "model": "audit-strong"})
+    assert checked_audit.status_code == 200, checked_audit.text
+    assert captured[0][0] == "https://audit.example/v1/responses" and captured[0][1] == "audit-secret"
+    checked_fallback = client.post("/api/v1/settings/audit/test", json={"base_url": "", "api_key": "", "model": "audit-strong"})
+    assert checked_fallback.status_code == 200, checked_fallback.text
+    assert captured[1][0] == "https://vision.example/v1/responses" and captured[1][1] == "vision-secret"
+    assert client.post("/api/v1/settings/audit/test", json={"base_url": "https://other.example/v1", "api_key": "", "model": "audit-strong"}).status_code == 422
+
+    reverted = client.post("/api/v1/settings/audit", json={
+        "base_url": "", "api_key": "", "clear_api_key": True, "model": "", "reasoning_effort": "",
+    })
+    assert reverted.status_code == 200, reverted.text
+    assert reverted.json()["using_vision_fallback"] is True
+    assert reverted.json()["effective_model"] == "vision-fast"
+    assert backend.vision.service.audit_model_settings() == ("https://vision.example/v1", "vision-secret", "vision-fast", "medium")
+
+
+def test_generation_unsupported_surfaces_reason_and_records_image_issue(isolated_collector_db, vision_provider):
+    _collected_vision_record()
+    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=[
+        _vision_response(VISION_RELATED),
+        _vision_response({"supported": False, "reason": "原图下半部分渲染为纯黑块，遮挡关键坐标标注"}),
+    ]):
+        res = client.post("/api/records/vision-image/generate").json()
+    assert res["vision_state"] == "generation_failed"
+    assert "纯黑块" in res["vision_error"]
+
+    with patch.object(backend.infrastructure.provider, "urlopen", side_effect=[
+        _vision_response({**VISION_ANNOTATION, "image_issue": "原图将布罗德曼 22 区误标为初级听觉皮质，已在解析中纠正"}),
+        _vision_response(VISION_AUDIT_PASS),
+    ]):
+        ok = client.post("/api/records/vision-image/generate").json()
+    assert ok["vision_state"] == "generated"
+    assert "22 区" in ok["image_issue"]
+    assert client.get("/api/records/vision-image").json()["image_issue"] == ok["image_issue"]
 

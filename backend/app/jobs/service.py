@@ -97,6 +97,7 @@ def _repair(connection, job, message, record_ids):
             connection.execute("""UPDATE record_vision SET
                 relevance=CASE WHEN active_stage='recognition' THEN 'failed' ELSE relevance END,
                 generation=CASE WHEN active_stage='generation' THEN 'failed' ELSE generation END,
+                audit_status=CASE WHEN active_stage='audit' THEN 'failed' ELSE audit_status END,
                 active_stage='',active_job_id=NULL,error=? WHERE active_job_id=?""", (message, job_id))
         if kind == "vision_review":
             changed = connection.execute("UPDATE review_vision_job SET status='failed',error=? WHERE id=? AND status='running'",

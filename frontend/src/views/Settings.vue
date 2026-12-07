@@ -2,17 +2,18 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, type CollectorConfig, type Data, type PromptItem, type PromptPlaceholder, type PromptsConfig } from "../api";
-type Kind = "agent" | "vision";
+type Kind = "agent" | "vision" | "audit";
 type Model = { id: string };
 type Action = "models" | "test" | "save";
 const state=ref<Data|null>(null),error=ref(""),loading=ref(false);
 const agent=ref({base_url:"https://api.openai.com/v1",api_key:"",clear_api_key:false,main_agent_model:"",sub_agent_model:"",reasoning_effort:"high"});
 const vision=ref({base_url:"https://api.openai.com/v1",api_key:"",clear_api_key:false,model:"",reasoning_effort:"high"});
-const models = ref<Record<Kind, Model[]>>({agent: [], vision: []});
-const connectionErrors = ref<Record<Kind, string>>({agent: "", vision: ""});
-const fetched = ref<Record<Kind, boolean>>({agent: false, vision: false});
-const pending = ref<Record<Kind, Action | null>>({agent: null, vision: null});
-const busy = computed(() => !!(pending.value.agent || pending.value.vision));
+const audit=ref({base_url:"",api_key:"",clear_api_key:false,model:"",reasoning_effort:"",using_vision_fallback:true,effective_model:"",effective_base_url:"",effective_reasoning_effort:"high"});
+const models = ref<Record<Kind, Model[]>>({agent: [], vision: [], audit: []});
+const connectionErrors = ref<Record<Kind, string>>({agent: "", vision: "", audit: ""});
+const fetched = ref<Record<Kind, boolean>>({agent: false, vision: false, audit: false});
+const pending = ref<Record<Kind, Action | null>>({agent: null, vision: null, audit: null});
+const busy = computed(() => !!(pending.value.agent || pending.value.vision || pending.value.audit));
 const collector = ref<CollectorConfig>({
   policy: "open", allow_private_hosts: false,
   max_image_mib: 20, resolution_mode: "any",
@@ -53,7 +54,7 @@ async function saveSchedule() {
   } catch (e) { ElMessage.error((e as Error).message); }
   finally { savingSchedule.value = false; }
 }
-const forms = { agent, vision };
+const forms = { agent, vision, audit };
 function applyProfile(kind: Kind, profile: Data) {
   if (state.value) state.value[kind] = profile;
   Object.assign(forms[kind].value, profile, {api_key: "", clear_api_key: false});
@@ -94,6 +95,7 @@ async function load() {
     discovery.value = loaded.discovery;
     applyProfile("agent", loaded.agent);
     applyProfile("vision", loaded.vision);
+    if (loaded.audit) applyProfile("audit", loaded.audit);
     Object.assign(collector.value, loaded.collector || {});
     applyPrompts(loaded.prompts);
     promptError.value = "";
@@ -107,8 +109,8 @@ async function load() {
 function suggestModels(kind: Kind) {
   return (query: string) => models.value[kind].filter(({id}) => id.toLowerCase().includes(query.trim().toLowerCase()));
 }
-const agentSuggestions = suggestModels("agent"), visionSuggestions = suggestModels("vision");
-for (const kind of ["agent", "vision"] as const) {
+const agentSuggestions = suggestModels("agent"), visionSuggestions = suggestModels("vision"), auditSuggestions = suggestModels("audit");
+for (const kind of ["agent", "vision", "audit"] as const) {
   watch(() => [forms[kind].value.base_url, forms[kind].value.api_key, forms[kind].value.clear_api_key], () => {
     models.value[kind] = [];
     fetched.value[kind] = false;
@@ -119,24 +121,37 @@ for (const kind of ["agent", "vision"] as const) {
 async function configure(kind: Kind, action: Action) {
   const form = forms[kind].value;
   connectionErrors.value[kind] = "";
-  if (!form.base_url.trim()) {
+  const effectiveBase = form.base_url.trim() || (kind === "audit" ? vision.value.base_url.trim() : "");
+  if (!effectiveBase) {
     connectionErrors.value[kind] = "请先填写 Base URL";
     return;
   }
   if (action !== "save" && form.clear_api_key) return;
   const connection = {base_url: form.base_url.trim(), api_key: form.api_key.trim(), clear_api_key: form.clear_api_key};
-  const model = kind === "agent" ? agent.value.main_agent_model.trim() : vision.value.model.trim();
+  const model = kind === "agent" ? agent.value.main_agent_model.trim() : (kind === "vision" ? vision.value.model.trim() : audit.value.model.trim());
   const subModel = agent.value.sub_agent_model.trim();
-  if (action !== "models" && !model) {
+  if (action !== "models" && kind !== "audit" && !model) {
     ElMessage.error(kind === "agent" ? "请填写主 Agent 模型 ID" : "请填写视觉模型 ID");
+    return;
+  }
+  if (action === "test" && kind === "audit" && !model && !vision.value.model.trim()) {
+    ElMessage.error("请填写审核模型 ID 或先配置视觉模型");
     return;
   }
   if (action === "save" && kind === "agent" && !subModel) {
     ElMessage.error("请填写子 Agent 模型 ID");
     return;
   }
-  const savePayload = kind === "agent" ? {main_agent_model: model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort} : {model, reasoning_effort: vision.value.reasoning_effort};
-  const testPayload = kind === "agent" ? {model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort} : {model, reasoning_effort: vision.value.reasoning_effort};
+  const savePayload = kind === "agent"
+    ? {main_agent_model: model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort}
+    : kind === "vision"
+      ? {model, reasoning_effort: vision.value.reasoning_effort}
+      : {model, reasoning_effort: audit.value.reasoning_effort};
+  const testPayload = kind === "agent"
+    ? {model, sub_agent_model: subModel, reasoning_effort: agent.value.reasoning_effort}
+    : kind === "vision"
+      ? {model, reasoning_effort: vision.value.reasoning_effort}
+      : {model, ...(audit.value.reasoning_effort ? {reasoning_effort: audit.value.reasoning_effort} : {})};
   const fields = action === "save" ? savePayload : action === "test" ? testPayload : {};
   const suffix = action === "save" ? "" : `/${action}`;
   pending.value[kind] = action;
@@ -155,6 +170,10 @@ async function configure(kind: Kind, action: Action) {
     } else {
       applyProfile(kind, result);
       if (kind === "agent") discovery.value = await api("/settings/discovery");
+      if (kind === "vision") {
+        const refreshed = await api<Data>("/settings");
+        if (refreshed.audit) applyProfile("audit", refreshed.audit);
+      }
       ElMessage.success("配置已保存，密钥不会回显");
     }
   } catch (e) {
@@ -298,6 +317,17 @@ onMounted(load);
       <p v-if="fetched.vision" class="field-help">{{ models.vision.length ? `已获取 ${models.vision.length} 个可选模型` : '接口未返回可用模型，请手动输入模型 ID' }}</p>
       <el-alert v-if="connectionErrors.vision" :title="connectionErrors.vision" type="error" :closable="false" show-icon class="connection-error" />
       <div class="toolbar"><el-button :loading="pending.vision==='test'" :disabled="vision.clear_api_key" @click="configure('vision', 'test')">检查连接</el-button><el-button type="primary" :loading="pending.vision==='save'" @click="configure('vision', 'save')">保存视觉配置</el-button></div>
+    </el-form>
+  </section>
+  <section class="panel provider-form"><div class="section-heading"><div><h2>审核模型连接 · 可选独立配置</h2><p>用于结合原图对生成的知识点进行阻断项核查；模型留空时默认复用上方视觉模型。</p></div><el-tag :type="audit.using_vision_fallback ? (state?.audit?.configured ? 'info' : 'warning') : (state?.audit?.configured ? 'success' : 'warning')">{{audit.using_vision_fallback ? (state?.audit?.configured ? '默认复用视觉模型' : '未配置视觉模型') : (state?.audit?.configured ? '独立审核模型' : '待完善密钥')}}</el-tag></div>
+    <el-form label-position="top" :disabled="loading || !!pending.audit" @submit.prevent>
+      <el-form-item label="Base URL（选填）"><el-input v-model="audit.base_url" :placeholder="vision.base_url ? `留空复用视觉模型地址：${vision.base_url}` : 'https://api.openai.com/v1'"/></el-form-item>
+      <el-form-item label="API Key（选填）"><el-input v-model="audit.api_key" :disabled="audit.clear_api_key" type="password" show-password autocomplete="new-password" :placeholder="state?.audit?.api_key_configured ? '留空保留现有审核密钥' : '留空且地址相同时复用视觉模型密钥'"/><div class="field-help">支持填写真实独立网关密钥；留空且 Base URL 与视觉模型一致时自动复用视觉模型密钥。</div><el-checkbox v-if="state?.audit?.api_key_configured" v-model="audit.clear_api_key" @change="audit.api_key = ''">清除已保存的审核密钥</el-checkbox></el-form-item>
+      <el-form-item label="审核模型（选填）"><div class="model-picker"><el-autocomplete v-model="audit.model" :fetch-suggestions="auditSuggestions" value-key="id" :placeholder="vision.model ? `留空默认复用视觉模型：${vision.model}` : '输入或选择审核模型 ID'"/><el-button :loading="pending.audit==='models'" :disabled="audit.clear_api_key" @click="configure('audit', 'models')">获取模型</el-button></div></el-form-item>
+      <el-form-item label="审核思考强度"><el-select v-model="audit.reasoning_effort" style="width:100%"><el-option :label="`跟随视觉模型（当前：${state?.vision?.reasoning_effort || 'high'}）`" value=""/><el-option label="Minimal · 最低" value="minimal"/><el-option label="Low · 较低" value="low"/><el-option label="Medium · 中等" value="medium"/><el-option label="High · 较高" value="high"/><el-option label="XHigh · 最高" value="xhigh"/></el-select></el-form-item>
+      <p v-if="fetched.audit" class="field-help">{{ models.audit.length ? `已获取 ${models.audit.length} 个可选模型` : '接口未返回可用模型，请手动输入模型 ID' }}</p>
+      <el-alert v-if="connectionErrors.audit" :title="connectionErrors.audit" type="error" :closable="false" show-icon class="connection-error" />
+      <div class="toolbar"><el-button :loading="pending.audit==='test'" :disabled="audit.clear_api_key" @click="configure('audit', 'test')">检查连接</el-button><el-button type="primary" :loading="pending.audit==='save'" @click="configure('audit', 'save')">保存审核配置</el-button></div>
     </el-form>
   </section>
   <section v-if="discovery" class="panel provider-form">

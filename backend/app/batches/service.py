@@ -282,7 +282,7 @@ def batch_source_status(batch_id: str, source_offset: int = 0, candidate_offset:
         counts.pop("not_applicable", None)
         failures = db.execute(f"""SELECT * FROM (SELECT r.id,r.file,{constants.VISION_STATE} AS state,v.error FROM records r
             JOIN record_vision v ON v.record_id=r.id WHERE r.batch_id=? AND v.automatic=1)
-            WHERE state IN ('recognition_failed','generation_failed') ORDER BY file,id LIMIT 100""", (batch_id,)).fetchall()
+            WHERE state IN ('recognition_failed','generation_failed','audit_failed') ORDER BY file,id LIMIT 100""", (batch_id,)).fetchall()
         job = db.execute("SELECT status,total,processed,error,kind FROM batch_vision_jobs WHERE batch_id=?", (batch_id,)).fetchone()
         review_running = bool(db.execute("SELECT 1 FROM review_vision_queue WHERE batch_id=? LIMIT 1", (batch_id,)).fetchone())
         recheck_count = db.execute(f"""SELECT COUNT(*) FROM records r LEFT JOIN record_vision v ON v.record_id=r.id

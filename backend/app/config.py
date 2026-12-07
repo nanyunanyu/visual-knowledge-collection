@@ -36,8 +36,8 @@ def _stored_setting(key: str, default: str = "") -> str:
     return row[0] if row else default
 
 def _redact_secrets(value: str) -> str:
-    secrets = [os.getenv("AGENT_API_KEY", ""), os.getenv("VISION_API_KEY", "")]
-    for kind in ("agent", "vision"):
+    secrets = [os.getenv("AGENT_API_KEY", ""), os.getenv("VISION_API_KEY", ""), os.getenv("AUDIT_API_KEY", "")]
+    for kind in ("agent", "vision", "audit"):
         try:
             secret = _profile(kind)["api_key"]
             if secret: secrets.append(secret)
@@ -58,6 +58,10 @@ def _agent_reasoning_effort() -> str:
 def _vision_reasoning_effort() -> str:
     value = _stored_setting("vision.reasoning_effort", "high").strip().lower()
     return value if value in AGENT_REASONING_EFFORTS else "high"
+
+def _audit_reasoning_effort() -> str:
+    value = _stored_setting("audit.reasoning_effort", "").strip().lower()
+    return value if value in AGENT_REASONING_EFFORTS else ""
 
 def _collector_policy() -> str:
     """open: 任意来源都尝试采集，许可判断后移到导出闸门；strict: 保留旧的关键词拦截。"""
@@ -112,24 +116,64 @@ def _profile(kind: str) -> dict[str, str]:
             "base_url": os.getenv("VISION_API_BASE_URL", "https://api.openai.com/v1"),
             "model": os.getenv("VISION_MODEL", ""),
         },
+        "audit": {
+            "base_url": os.getenv("AUDIT_API_BASE_URL", ""),
+            "model": os.getenv("AUDIT_MODEL", ""),
+        },
     }
     result = defaults[kind].copy()
     for key in result:
         result[key] = _stored_setting(f"{kind}.{key}", result[key])
     overridden = _stored_setting(f"{kind}.key_override") == "1"
     encrypted = _stored_setting(f"{kind}.api_key_ciphertext")
+    env_key = {"agent": "AGENT_API_KEY", "vision": "VISION_API_KEY", "audit": "AUDIT_API_KEY"}[kind]
     if encrypted:
         try:
             result["api_key"] = _settings_cipher().decrypt(encrypted.encode()).decode()
         except Exception:
             result["api_key"] = ""
     elif not overridden:
-        result["api_key"] = os.getenv("AGENT_API_KEY" if kind == "agent" else "VISION_API_KEY", "")
+        result["api_key"] = os.getenv(env_key, "")
     else:
         result["api_key"] = ""
     return result
 
+def _effective_audit_profile() -> dict[str, Any]:
+    raw = _profile("audit")
+    vision = _profile("vision")
+    raw_base = raw["base_url"].strip()
+    raw_model = raw["model"].strip()
+    raw_key = raw["api_key"]
+    raw_effort = _audit_reasoning_effort()
+    using_vision_model = not bool(raw_model)
+    effective_base = raw_base or vision["base_url"]
+    effective_model = vision["model"] if using_vision_model else raw_model
+    overridden = _stored_setting("audit.key_override") == "1"
+    if raw_key:
+        effective_key = raw_key
+    elif using_vision_model and not raw_base:
+        effective_key = vision["api_key"]
+    elif not overridden and _same_provider(effective_base, vision["base_url"]):
+        effective_key = vision["api_key"]
+    else:
+        effective_key = ""
+    return {
+        "base_url": raw_base,
+        "model": raw_model,
+        "reasoning_effort": raw_effort,
+        "api_key_configured": bool(raw_key),
+        "using_vision_fallback": using_vision_model,
+        "effective_base_url": effective_base,
+        "effective_model": effective_model,
+        "effective_reasoning_effort": raw_effort or _vision_reasoning_effort(),
+        "configured": bool(effective_key and effective_model),
+        "_api_key": effective_key,
+    }
+
 def _public_profile(kind: str) -> dict[str, Any]:
+    if kind == "audit":
+        effective = _effective_audit_profile()
+        return {k: v for k, v in effective.items() if k != "_api_key"}
     value = _profile(kind)
     model_key = "main_agent_model" if kind == "agent" else "model"
     profile = {
@@ -207,6 +251,13 @@ class VisionSettingsInput(BaseModel):
     model: str = Field(min_length=1, max_length=200)
     reasoning_effort: ReasoningEffort | None = None
 
+class AuditSettingsInput(BaseModel):
+    base_url: str = Field(default="", max_length=2000)
+    api_key: str = Field(default="", max_length=8192)
+    clear_api_key: bool = False
+    model: str = Field(default="", max_length=200)
+    reasoning_effort: ReasoningEffort | Literal[""] | None = None
+
 class CollectorInput(BaseModel):
     policy: str = Field(default="open", pattern="^(open|strict)$")
     allow_private_hosts: bool = False
@@ -235,6 +286,34 @@ def save_agent_config(payload: AgentSettingsInput):
 
 def save_vision_config(payload: VisionSettingsInput):
     return _save_profile("vision", payload)
+
+def save_audit_config(payload: AuditSettingsInput):
+    current = _profile("audit")
+    raw_base = payload.base_url.strip()
+    base_url = _provider_base_url(raw_base) if raw_base else ""
+    if current["api_key"] and not payload.api_key.strip() and not payload.clear_api_key and base_url and current["base_url"] and not _same_provider(base_url, current["base_url"]):
+        raise BusinessError(422, "更换 Base URL 时请重新输入 API Key，避免向新地址发送旧密钥")
+    effort = _audit_reasoning_effort() if payload.reasoning_effort is None else payload.reasoning_effort
+    pairs = {
+        "base_url": base_url,
+        "model": payload.model.strip(),
+        "reasoning_effort": effort,
+    }
+    with storage.connect() as db:
+        for key, value in pairs.items():
+            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"audit.{key}", value))
+        if payload.api_key.strip():
+            token = _settings_cipher(create=True).encrypt(payload.api_key.strip().encode()).decode()
+            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("audit.api_key_ciphertext", token))
+            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value='1'", ("audit.key_override", "1"))
+        elif payload.clear_api_key:
+            db.execute("DELETE FROM app_settings WHERE key=?", ("audit.api_key_ciphertext",))
+            if not base_url and not pairs["model"]:
+                db.execute("DELETE FROM app_settings WHERE key=?", ("audit.key_override",))
+            else:
+                db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value='1'", ("audit.key_override", "1"))
+        db.commit()
+    return _public_profile("audit")
 
 def _event(batch_id: str, source_id: str | None, stage: str, status: str, detail: str = "", *, source_status: str | None = None):
     detail = _redact_secrets(detail)

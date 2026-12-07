@@ -33,6 +33,7 @@ def init_db() -> None:
         db.execute("""UPDATE record_vision SET
             relevance=CASE WHEN active_stage='recognition' THEN 'failed' ELSE relevance END,
             generation=CASE WHEN active_stage='generation' THEN 'failed' ELSE generation END,
+            audit_status=CASE WHEN active_stage='audit' THEN 'failed' ELSE audit_status END,
             active_stage='',active_job_id=NULL,error='服务重启中断了 AI 请求，可手动补跑' WHERE active_stage!=''""")
         db.execute("""UPDATE batch_vision_jobs SET status='failed',error='服务重启中断了 AI 补跑'
             WHERE status='running'""")

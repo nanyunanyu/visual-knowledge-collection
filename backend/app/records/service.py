@@ -3,8 +3,10 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import zipfile
 from pathlib import Path, PurePosixPath
+from typing import Literal
 from uuid import uuid4
 from PIL import Image, ImageFilter, UnidentifiedImageError
 from ..errors import BusinessError
@@ -178,11 +180,13 @@ class RecordFilters(BaseModel):
     quality: str = ""
     q: str = ""
     vision_state: constants.VisionFilter = ""
+    audit_status: constants.AuditFilter = ""
 
 class ReviewVisionInput(BaseModel):
     record_ids: list[str] | None = Field(default=None, min_length=1, max_length=500)
     filters: RecordFilters | None = None
     max_count: int | None = Field(default=None, ge=1)
+    mode: Literal["generate", "audit"] = "generate"
 
 def _record_filters(filters: RecordFilters) -> tuple[list[str], list[str]]:
     clauses, args = [], []
@@ -195,34 +199,53 @@ def _record_filters(filters: RecordFilters) -> tuple[list[str], list[str]]:
         clauses.append("(r.id LIKE ? OR r.knowledge_point LIKE ? OR r.description LIKE ? OR r.file LIKE ?)")
         args.extend([f"%{filters.q}%"] * 4)
     if filters.vision_state:
-        states = {"retryable": constants.VISION_RETRYABLE_STATES, "failed": ("recognition_failed", "generation_failed")}.get(
+        states = {"retryable": constants.VISION_RETRYABLE_STATES, "failed": ("recognition_failed", "generation_failed", "audit_failed")}.get(
             filters.vision_state, (filters.vision_state,))
         clauses.append(f"({constants.VISION_STATE}) IN ({','.join('?' for _ in states)})")
         args.extend(states)
+    if filters.audit_status:
+        clauses.append(f"({constants.AUDIT_STATUS})=?")
+        args.append(filters.audit_status)
     return clauses, args
 
 def list_records(batch_id: str = "", status: str = "", discipline: str = "", subfield: str = "", quality: str = "",
-                 q: str = "", limit: int = 200, offset: int = 0, vision_state: constants.VisionFilter = ""):
+                 q: str = "", limit: int = 200, offset: int = 0, vision_state: constants.VisionFilter = "",
+                 audit_status: constants.AuditFilter = ""):
+    from ..repositories import vision as vision_store
     limit = min(max(limit, 1), 500)
     clauses, args = _record_filters(RecordFilters(batch_id=batch_id, status=status, discipline=discipline,
-                                                 subfield=subfield, quality=quality, q=q, vision_state=vision_state))
+                                                 subfield=subfield, quality=quality, q=q, vision_state=vision_state,
+                                                 audit_status=audit_status))
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     with storage.connect() as db:
 
-        total, eligible = db.execute(f"""SELECT COUNT(*),COALESCE(SUM(CASE WHEN {constants.REVIEW_VISION_ELIGIBLE} THEN 1 ELSE 0 END),0)
+        total, eligible, audit_eligible = db.execute(f"""SELECT COUNT(*),
+            COALESCE(SUM(CASE WHEN {constants.REVIEW_VISION_ELIGIBLE} THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN {constants.REVIEW_AUDIT_ELIGIBLE} THEN 1 ELSE 0 END),0)
             FROM records r LEFT JOIN record_vision v ON v.record_id=r.id""" + where, args).fetchone()
         rows = db.execute(f"""SELECT r.*,p.source_url,p.source_name,p.license,p.attribution,p.usage_scope,
             p.verified AS license_verified,{constants.VISION_STATE} AS vision_state,v.reason AS vision_note,v.error AS vision_error,
-            CASE WHEN {constants.REVIEW_VISION_ELIGIBLE} THEN 1 ELSE 0 END AS vision_batch_eligible
+            {constants.AUDIT_STATUS} AS audit_status,
+            CASE WHEN ({constants.AUDIT_STATUS}) IN ('passed','blocked') THEN COALESCE(v.audit_summary,'') ELSE '' END AS audit_summary,
+            CASE WHEN ({constants.AUDIT_STATUS}) IN ('passed','blocked') THEN COALESCE(v.audit_issues_json,'[]') ELSE '[]' END AS audit_issues_json,
+            COALESCE(v.image_issue,'') AS image_issue,
+            CASE WHEN {constants.REVIEW_VISION_ELIGIBLE} THEN 1 ELSE 0 END AS vision_batch_eligible,
+            CASE WHEN {constants.REVIEW_AUDIT_ELIGIBLE} THEN 1 ELSE 0 END AS audit_batch_eligible
             FROM records r LEFT JOIN provenance p ON p.record_id=r.id LEFT JOIN record_vision v ON v.record_id=r.id"""
             + where + " ORDER BY r.created_at DESC,r.id LIMIT ? OFFSET ?", [*args, limit, max(offset, 0)]).fetchall()
-    return {"items": [storage.row_dict(r) for r in rows], "total": total, "vision_eligible": eligible}
+    items = []
+    for row in rows:
+        item = storage.row_dict(row)
+        item["audit_issues"] = vision_store.decode_issues(item.pop("audit_issues_json", "[]"))
+        items.append(item)
+    return {"items": items, "total": total, "vision_eligible": eligible, "audit_eligible": audit_eligible}
 
 def adjacent_record(record_id: str, batch_id: str = "", status: str = "", discipline: str = "", subfield: str = "",
-                     quality: str = "", q: str = "", vision_state: constants.VisionFilter = ""):
+                     quality: str = "", q: str = "", vision_state: constants.VisionFilter = "",
+                     audit_status: constants.AuditFilter = ""):
     """Neighbors follow the review list order: newest first, then id ascending."""
     filters = RecordFilters(batch_id=batch_id, status=status, discipline=discipline, subfield=subfield,
-                            quality=quality, q=q, vision_state=vision_state)
+                            quality=quality, q=q, vision_state=vision_state, audit_status=audit_status)
     clauses, args = _record_filters(filters)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     source = "FROM records r LEFT JOIN record_vision v ON v.record_id=r.id"
@@ -247,15 +270,47 @@ def adjacent_record(record_id: str, batch_id: str = "", status: str = "", discip
     return {"prev_id": prev_row["id"] if prev_row else None, "next_id": next_row["id"] if next_row else None,
             "index": before_count + 1 if included else None, "total": total}
 
-def record_detail(record_id: str):
+def _record_detail_in(db: storage.Transaction, record_id: str) -> dict:
     from ..repositories import vision as vision_store
+    row = get_record(db, record_id)
+    screened = vision_store.get(db, record_id)
+    events = db.execute("SELECT action,detail,created_at FROM events WHERE record_id=? ORDER BY id DESC LIMIT 30", (record_id,)).fetchall()
+    audit_status = screened["effective_audit_status"] if screened else "pending"
+    show_record_audit = bool(screened and audit_status in {"passed", "blocked"})
+    suggestion = None
+    if screened and screened["suggestion_json"] and screened["audit_target"] == "suggestion":
+        try:
+            raw_sug = json.loads(screened["suggestion_json"])
+        except ValueError:
+            raw_sug = None
+        if isinstance(raw_sug, dict):
+            suggestion = {k: raw_sug[k] for k in ("discipline", "subfield", "image_type", "knowledge_point", "description") if k in raw_sug}
+    return {
+        **storage.row_dict(row),
+        "events": [storage.row_dict(r) for r in events],
+        "vision_state": screened["vision_state"] if screened else "not_applicable",
+        "vision_note": screened["reason"] if screened else "",
+        "vision_error": screened["error"] if screened else "",
+        "image_issue": screened["image_issue"] if screened else "",
+        "audit_status": audit_status,
+        "audit_summary": screened["audit_summary"] if show_record_audit else "",
+        "audit_issues": vision_store.decode_issues(screened["audit_issues_json"]) if show_record_audit else [],
+        "audit_fix_instruction": screened["audit_fix_instruction"] if (screened and audit_status == "blocked") else "",
+        "audit_model": screened["audit_model"] if show_record_audit else "",
+        "audit_attempts": screened["audit_attempts"] if show_record_audit else 0,
+        "audited_at": screened["audited_at"] if show_record_audit else "",
+        "audit_target": screened["audit_target"] if screened else "record",
+        "suggestion": suggestion,
+        "suggestion_audit_status": screened["audit_status"] if suggestion else "pending",
+        "suggestion_audit_summary": screened["audit_summary"] if suggestion else "",
+        "suggestion_audit_issues": vision_store.decode_issues(screened["audit_issues_json"]) if suggestion else [],
+        "suggestion_audit_fix_instruction": screened["audit_fix_instruction"] if suggestion else "",
+    }
+
+
+def record_detail(record_id: str):
     with storage.connect() as db:
-        row = get_record(db, record_id)
-        screened = vision_store.get(db, record_id)
-        events = db.execute("SELECT action,detail,created_at FROM events WHERE record_id=? ORDER BY id DESC LIMIT 30", (record_id,)).fetchall()
-    return {**storage.row_dict(row), "events": [storage.row_dict(r) for r in events],
-            "vision_state": screened["vision_state"] if screened else "not_applicable",
-            "vision_note": screened["reason"] if screened else "", "vision_error": screened["error"] if screened else ""}
+        return _record_detail_in(db, record_id)
 
 def get_image(record_id: str):
     with storage.connect() as db:
@@ -268,13 +323,25 @@ def get_image(record_id: str):
     return path, row["file"]
 
 def edit_record(record_id: str, payload: RecordEdit):
+    from ..repositories import vision as vision_store
+    content_hash = vision_store.annotation_hash(
+        payload.discipline, payload.subfield, payload.image_type, payload.knowledge_point, payload.description
+    )
     with storage.connect() as db:
         db.lock(f"record:{record_id}")
         get_record(db, record_id)
         db.execute("UPDATE records SET discipline=?,subfield=?,image_type=?,knowledge_point=?,description=?,updated_at=? WHERE id=?",
                    (*payload.model_dump().values(), storage.now(), record_id))
+        vision = db.execute("SELECT audit_status,audited_content_hash FROM record_vision WHERE record_id=?", (record_id,)).fetchone()
+        if vision:
+            if vision["audited_content_hash"] == content_hash and vision["audit_status"] in ("passed", "blocked"):
+                db.execute("UPDATE record_vision SET audit_target='record' WHERE record_id=?", (record_id,))
+            else:
+                db.execute("""UPDATE record_vision SET audit_status='pending',audit_target='record',audit_summary='',
+                    audit_issues_json='[]',audit_fix_instruction='',audit_model='',audit_attempts=0,
+                    audited_at='',audited_content_hash='' WHERE record_id=?""", (record_id,))
         log_event(db, record_id, "edited", "更新图文标注")
-        return storage.row_dict(get_record(db, record_id))
+        return _record_detail_in(db, record_id)
 
 def review_record(record_id: str, payload: ReviewInput):
     if payload.status == "approved" and not (payload.source_name.strip() or payload.source_url.strip()):

@@ -2,13 +2,13 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox, type TableInstance } from "element-plus";
-import { MagicStick } from "@element-plus/icons-vue";
-import { api, statusText, statusType, visionLabels, type Data, type ReviewVisionJob, type VisionState } from "../api";
+import { MagicStick, Checked } from "@element-plus/icons-vue";
+import { api, auditLabels, auditTagType, statusText, statusType, visionLabels, type AuditStatus, type Data, type ReviewVisionJob, type VisionState } from "../api";
 const props = defineProps<{ qualityOnly?: boolean }>();
 const route = useRoute();
 const router = useRouter();
-const data = ref<{items: Data[]; total: number; vision_eligible: number}>({ items: [], total: 0, vision_eligible: 0 });
-const loading = ref(false), q = ref(String(route.query.q || "")), status = ref(String(route.query.status || "")), visionFilter = ref(String(route.query.vision_state || "")), page = ref(1), pageSize = 50;
+const data = ref<{items: Data[]; total: number; vision_eligible: number; audit_eligible: number}>({ items: [], total: 0, vision_eligible: 0, audit_eligible: 0 });
+const loading = ref(false), q = ref(String(route.query.q || "")), status = ref(String(route.query.status || "")), visionFilter = ref(String(route.query.vision_state || "")), auditFilter = ref(String(route.query.audit_status || "")), page = ref(1), pageSize = 50;
 const batchId = ref(String(route.query.batch_id || ""));
 const discipline = ref(String(route.query.discipline || ""));
 const subfield = ref(String(route.query.subfield || ""));
@@ -31,7 +31,8 @@ let listRequest = 0, jobRequest = 0, timer: number | undefined;
 const listPath = computed(() => props.qualityOnly ? "/quality" : "/records");
 const filters = computed(() => ({ batch_id: batchId.value || "", status: status.value || "", q: q.value.trim(),
   discipline: discipline.value || "", subfield: subfield.value || "",
-  quality: props.qualityOnly ? "review" : "", vision_state: props.qualityOnly ? "" : (visionFilter.value || "") }));
+  quality: props.qualityOnly ? "review" : "", vision_state: props.qualityOnly ? "" : (visionFilter.value || ""),
+  audit_status: props.qualityOnly ? "" : (auditFilter.value || "") }));
 const query = computed(() => `/records?${new URLSearchParams({ ...filters.value, limit: String(pageSize), offset: String((page.value - 1) * pageSize) })}`);
 function listQuery() {
   const query: Record<string, string> = {};
@@ -41,6 +42,7 @@ function listQuery() {
   if (discipline.value) query.discipline = discipline.value;
   if (subfield.value) query.subfield = subfield.value;
   if (!props.qualityOnly && visionFilter.value) query.vision_state = visionFilter.value;
+  if (!props.qualityOnly && auditFilter.value) query.audit_status = auditFilter.value;
   return query;
 }
 function batchLabel(batch: Data) {
@@ -58,13 +60,15 @@ async function load(background = false) {
     data.value = result;
   } catch (e) {
     if (request === listRequest && !background) {
-      data.value = { items: [], total: 0, vision_eligible: 0 };
+      data.value = { items: [], total: 0, vision_eligible: 0, audit_eligible: 0 };
       ElMessage.error((e as Error).message);
     }
   } finally { if (request === listRequest) loading.value = false; }
 }
 function clearSelection() { table.value?.clearSelection(); selected.value = []; }
-function canSelect(row: Data) { return Boolean(row.vision_batch_eligible) && !jobRunning.value && !submitting.value; }
+function canSelect(row: Data) { return Boolean(row.vision_batch_eligible || row.audit_batch_eligible) && !jobRunning.value && !submitting.value; }
+const selectedVisionIds = computed(() => selected.value.filter(row => row.vision_batch_eligible).map(row => row.id as string));
+const selectedAuditIds = computed(() => selected.value.filter(row => row.audit_batch_eligible).map(row => row.id as string));
 async function refreshJob() {
   const request = ++jobRequest;
   try {
@@ -79,23 +83,25 @@ async function refreshJob() {
     }
   } catch (e) { if (request === jobRequest) jobError.value = (e as Error).message; }
 }
-async function submitVision(all: boolean) {
+async function submitVision(all: boolean, mode: "generate" | "audit" = "generate") {
   if (jobRunning.value || submitting.value || loading.value || jobError.value) return;
-  const ids = selected.value.map(row => row.id as string);
-  const count = all ? data.value.vision_eligible : ids.length;
+  const ids = mode === "audit" ? selectedAuditIds.value : selectedVisionIds.value;
+  const count = all ? (mode === "audit" ? data.value.audit_eligible : data.value.vision_eligible) : ids.length;
   if (!count) return;
-  const payload = all ? { filters: { ...filters.value }, max_count: count } : { record_ids: ids };
+  const payload = all ? { filters: { ...filters.value }, max_count: count, mode } : { record_ids: ids, mode };
+  const title = mode === "audit" ? "批量模型审核" : "批量识图并生成";
+  const noun = mode === "audit" ? "审核" : "识图与生成";
   submitting.value = true;
   try {
     try {
-      await ElMessageBox.confirm(`${all ? '当前筛选结果中' : '已勾选'}最多 ${count} 张图片将提交给视觉模型，可能产生模型费用。`,
-        "批量识图并生成", { type: "warning", confirmButtonText: "开始处理", cancelButtonText: "取消" });
+      await ElMessageBox.confirm(`${all ? "当前筛选结果中" : "已勾选"}最多 ${count} 条记录将提交给模型进行${noun}，可能产生模型费用。`,
+        title, { type: "warning", confirmButtonText: "开始处理", cancelButtonText: "取消" });
     } catch { return; }
-    const result = await api<{ id: string; total: number; skipped: number }>("/records/vision/jobs", {
+    const result = await api<{ id: string; kind?: "generate" | "audit"; total: number; skipped: number }>("/records/vision/jobs", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     });
-    ElMessage.success(`已提交 ${result.total} 张图片${result.skipped ? `，跳过 ${result.skipped} 张` : ''}`);
-    job.value = { id: result.id, status: "running", total: result.total, processed: 0, generated: 0, unrelated: 0, uncertain: 0, failed: 0, skipped: 0, error: "" };
+    ElMessage.success(`已提交 ${result.total} 条记录${result.skipped ? `，跳过 ${result.skipped} 条` : ""}`);
+    job.value = { id: result.id, kind: mode, status: "running", total: result.total, processed: 0, generated: 0, unrelated: 0, uncertain: 0, audit_passed: 0, audit_blocked: 0, failed: 0, skipped: 0, error: "" };
     clearSelection();
     void load(true);
   } catch (e) { ElMessage.error((e as Error).message); }
@@ -117,11 +123,11 @@ watch([discipline, categories], () => {
   if (!Object.keys(categories.value).length || !subfield.value) return;
   if (!subjectOptions.value.includes(subfield.value)) subfield.value = "";
 });
-watch([batchId, status, q, visionFilter, discipline, subfield], () => {
+watch([batchId, status, q, visionFilter, auditFilter, discipline, subfield], () => {
   if (route.path !== listPath.value) return;
   if (typeof batchId.value !== "string") { batchId.value = ""; return; }
   const next = listQuery();
-  const same = (["batch_id", "status", "q", "vision_state", "discipline", "subfield"] as const)
+  const same = (["batch_id", "status", "q", "vision_state", "audit_status", "discipline", "subfield"] as const)
     .every(key => String(route.query[key] || "") === (next[key] || ""));
   if (!same) router.replace({ path: listPath.value, query: next });
 });
@@ -130,12 +136,14 @@ watch(() => route.query, () => {
   const nextBatch = String(route.query.batch_id || "");
   const nextStatus = String(route.query.status || "");
   const nextVision = String(route.query.vision_state || "");
+  const nextAudit = String(route.query.audit_status || "");
   const nextQ = String(route.query.q || "");
   const nextDiscipline = String(route.query.discipline || "");
   const nextSubfield = String(route.query.subfield || "");
   if (batchId.value !== nextBatch) batchId.value = nextBatch;
   if (status.value !== nextStatus) status.value = nextStatus;
   if (visionFilter.value !== nextVision) visionFilter.value = nextVision;
+  if (auditFilter.value !== nextAudit) auditFilter.value = nextAudit;
   if (q.value.trim() !== nextQ) q.value = nextQ;
   if (discipline.value !== nextDiscipline) discipline.value = nextDiscipline;
   if (subfield.value !== nextSubfield) subfield.value = nextSubfield;
@@ -187,16 +195,23 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
         <el-option label="所有 AI 失败" value="failed"/>
         <el-option v-for="(label, key) in visionLabels" :key="key" :label="label" :value="key"/>
       </el-select>
+      <el-select v-if="!qualityOnly" v-model="auditFilter" clearable placeholder="全部模型审核" aria-label="模型审核状态" class="records-filter">
+        <el-option v-for="(label, key) in auditLabels" :key="key" :label="label" :value="key"/>
+      </el-select>
     </div>
     <div v-if="!qualityOnly" class="records-bulk">
-      <el-button type="primary" :icon="MagicStick" :disabled="!selected.length || loading || jobRunning || !!jobError" :loading="submitting" @click="submitVision(false)">处理勾选 ({{ selected.length }})</el-button>
-      <el-button :disabled="!data.vision_eligible || loading || jobRunning || submitting || !!jobError" @click="submitVision(true)">处理全部筛选结果 ({{ data.vision_eligible }})</el-button>
+      <el-button type="primary" :icon="MagicStick" :disabled="!selectedVisionIds.length || loading || jobRunning || !!jobError" :loading="submitting" @click="submitVision(false, 'generate')">处理勾选 ({{ selectedVisionIds.length }})</el-button>
+      <el-button :disabled="!data.vision_eligible || loading || jobRunning || submitting || !!jobError" @click="submitVision(true, 'generate')">处理全部筛选结果 ({{ data.vision_eligible }})</el-button>
+      <el-button type="success" plain :icon="Checked" :disabled="!selectedAuditIds.length || loading || jobRunning || !!jobError" :loading="submitting" @click="submitVision(false, 'audit')">模型审核勾选 ({{ selectedAuditIds.length }})</el-button>
+      <el-button :disabled="!data.audit_eligible || loading || jobRunning || submitting || !!jobError" @click="submitVision(true, 'audit')">模型审核全部筛选 ({{ data.audit_eligible || 0 }})</el-button>
     </div>
     <el-alert v-if="!qualityOnly && jobError" title="暂时无法获取 AI 批量任务状态" type="warning" :closable="false" />
     <section v-if="!qualityOnly && job" class="records-job" aria-label="批量 AI 进度" aria-live="polite">
-      <div class="records-job-summary"><b>{{ jobRunning ? '批量 AI 处理中' : job.status === 'failed' ? '批量 AI 已中断' : job.status === 'cancelled' ? '识别已停止' : '批量 AI 已结束' }}</b><span>{{ job.processed }} / {{ job.total }}</span>
-        <el-button v-if="jobRunning" type="danger" plain :loading="stopping" @click="stopVision">停止识别</el-button>
-        <span class="muted">已生成 {{ job.generated }} · 不相关 {{ job.unrelated }} · 不确定 {{ job.uncertain }} · 失败 {{ job.failed }} · 跳过 {{ job.skipped }}</span>
+      <div class="records-job-summary"><b>{{ job.kind === 'audit' ? (jobRunning ? '批量模型审核中' : job.status === 'failed' ? '批量模型审核已中断' : job.status === 'cancelled' ? '模型审核已停止' : '批量模型审核已结束') : (jobRunning ? '批量 AI 处理中' : job.status === 'failed' ? '批量 AI 已中断' : job.status === 'cancelled' ? '识别已停止' : '批量 AI 已结束') }}</b><span>{{ job.processed }} / {{ job.total }}</span>
+        <el-button v-if="jobRunning" type="danger" plain :loading="stopping" @click="stopVision">停止处理</el-button>
+        <span v-if="job.kind === 'audit'" class="muted">审核通过 {{ job.audit_passed || 0 }} · 有阻断项 {{ job.audit_blocked || 0 }} · 失败 {{ job.failed }} · 跳过 {{ job.skipped }}</span>
+        <span v-else class="muted">已生成 {{ job.generated }} · 有阻断项 {{ job.audit_blocked || 0 }} · 不相关 {{ job.unrelated }} · 不确定 {{ job.uncertain }} · 失败 {{ job.failed }} · 跳过 {{ job.skipped }}</span>
+        <el-button v-if="job.audit_blocked" link type="danger" @click="auditFilter = 'blocked'">查看阻断项</el-button>
         <el-button v-if="job.failed" link type="primary" @click="visionFilter = 'failed'">查看失败</el-button>
       </div>
       <el-progress :percentage="Math.floor(100 * job.processed / job.total)" :show-text="false" :status="job.status === 'failed' ? 'exception' : undefined"/>
@@ -213,6 +228,12 @@ onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer); ++list
         <el-table-column label="AI 处理" width="106"><template #default="{ row }">
           <el-tooltip :disabled="!row.vision_error && !row.vision_note" :content="row.vision_error || row.vision_note" placement="top">
             <span :class="{ 'vision-error-text': row.vision_state?.endsWith('_failed') }">{{ row.vision_state === 'not_applicable' ? '—' : visionLabels[row.vision_state as VisionState] }}</span>
+          </el-tooltip>
+        </template></el-table-column>
+        <el-table-column v-if="!qualityOnly" label="模型审核" width="106"><template #default="{ row }">
+          <el-tooltip :disabled="!row.audit_summary && !row.vision_error" :content="row.audit_summary || row.vision_error" placement="top">
+            <el-tag v-if="row.audit_status && row.audit_status !== 'pending'" :type="auditTagType[row.audit_status as AuditStatus] || 'info'">{{ auditLabels[row.audit_status as AuditStatus] || row.audit_status }}</el-tag>
+            <span v-else class="muted">{{ row.knowledge_point === '待生成' ? '—' : auditLabels.pending }}</span>
           </el-tooltip>
         </template></el-table-column>
         <el-table-column label="复核状态" width="106"><template #default="{ row }"><el-tag :type="statusType[row.status]">{{ statusText[row.status] || row.status }}</el-tag></template></el-table-column>

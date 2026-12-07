@@ -32,7 +32,7 @@ const batchKind: Record<string, string> = { discovery: "自主探索", increment
 const candidateLabels: Record<string, string> = { duplicate: "跳过", testing: "验证中", collecting: "采集中", succeeded: "已采集", partial: "待继续", no_images: "无新增图片", failed: "未通过", cancelled: "已取消" };
 let requestId = 0, timer: number | undefined;
 const vision = computed(() => detail.value?.vision || null);
-const visionFailed = computed(() => (vision.value?.counts.recognition_failed || 0) + (vision.value?.counts.generation_failed || 0));
+const visionFailed = computed(() => (vision.value?.counts.recognition_failed || 0) + (vision.value?.counts.generation_failed || 0) + (vision.value?.counts.audit_failed || 0));
 const collected = computed(() => detail.value?.collected_images ?? summary.value?.total ?? 0);
 const target = computed(() => detail.value?.target_images ?? summary.value?.target_images ?? 0);
 const progress = computed(() => target.value ? Math.min(100, Math.round(100 * Number(collected.value) / Number(target.value))) : 0);
@@ -370,13 +370,14 @@ onUnmounted(() => { stop(); requestId++; });
       <div class="section-heading">
         <div><h2>AI 处理</h2><p>识别和知识点生成的结果会保留在这里。</p></div>
         <div class="detail-actions">
+          <el-button v-if="vision.counts.audit_blocked" type="danger" plain @click="router.push(`/records?batch_id=${encodeURIComponent(batchId)}&audit_status=blocked`)">查看审核阻断项（{{ vision.counts.audit_blocked }}）</el-button>
           <el-button v-if="vision.legacy_recheck_count" :loading="startingVision" :disabled="!vision.can_recheck || !!error" @click="recheckVision">按新标准复核旧批次（{{ vision.legacy_recheck_count }}）</el-button>
           <el-button v-if="vision.job?.status === 'running'" type="danger" plain :loading="stoppingVision" @click="stopVision">停止识别</el-button>
           <el-button type="primary" :icon="RefreshRight" :loading="startingVision" :disabled="!vision.can_retry || !!error" @click="retryVision">一键补跑 AI</el-button>
         </div>
       </div>
       <el-alert v-if="vision.review_running" title="该批次有图片正在图文审核中批量处理" type="info" :closable="false" />
-      <div class="vision-cards"><div v-for="key in visionStates" v-show="!key.endsWith('_running') || vision.counts[key]" :key="key"><span>{{ visionLabels[key] }}</span><b>{{ vision.counts[key] || 0 }}</b></div></div>
+      <div class="vision-cards"><div v-for="key in visionStates" v-show="(!key.endsWith('_running') && key !== 'audit_passed') || vision.counts[key]" :key="key"><span>{{ visionLabels[key] }}</span><b>{{ vision.counts[key] || 0 }}</b></div></div>
       <div v-if="vision.job" class="vision-progress" aria-live="polite">
         <span>{{ vision.job.kind === "recheck" ? "旧批次复核" : "补跑" }}{{ vision.job.status === "running" ? "中" : vision.job.status === "completed" ? "结束" : vision.job.status === "cancelled" ? "已停止" : "中断" }}：{{ vision.job.processed }} / {{ vision.job.total }}</span>
         <el-progress :percentage="vision.job.total ? Math.floor(100 * vision.job.processed / vision.job.total) : 0" :show-text="false" :status="vision.job.status === 'failed' ? 'exception' : undefined" />

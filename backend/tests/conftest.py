@@ -86,7 +86,7 @@ def legacy_test_dispatch(monkeypatch):
             factory = workers.threading.Thread
             def run(id=job_id):
                 return service.execute(id, heartbeat=False)
-            if kind == "vision_single":
+            if kind in ("vision_single", "vision_audit_single"):
                 run()
             elif factory is not unpatched_thread:
                 factory(target=run, args=(job_id,), daemon=True).start()

@@ -295,15 +295,28 @@ class ProviderTestInput(ProviderConnectionInput):
     reasoning_effort: config_store.ReasoningEffort | None = None
 
 def _connection_settings(kind: str, payload: ProviderConnectionInput) -> tuple[str, str]:
-    if kind not in {"agent", "vision"}:
+    if kind not in {"agent", "vision", "audit"}:
         raise BusinessError(404, "未知模型类型")
-    base = config_store._provider_base_url(payload.base_url)
+    raw_base = payload.base_url.strip()
+    vision = config_store._profile("vision") if kind == "audit" else None
+    if kind == "audit" and not raw_base:
+        base = config_store._provider_base_url(vision["base_url"])
+    else:
+        base = config_store._provider_base_url(payload.base_url)
     key = payload.api_key.strip()
     if not key and not payload.clear_api_key:
         saved = config_store._profile(kind)
-        if saved["api_key"] and not config_store._same_provider(base, saved["base_url"]):
-            raise BusinessError(422, "更换 Base URL 时请重新输入 API Key，避免向新地址发送旧密钥")
-        key = saved["api_key"]
+        if kind == "audit" and not raw_base:
+            if saved["api_key"] and saved["base_url"] and config_store._same_provider(base, saved["base_url"]):
+                key = saved["api_key"]
+            elif vision and vision["api_key"]:
+                key = vision["api_key"]
+        elif saved["api_key"]:
+            if saved["base_url"] and not config_store._same_provider(base, saved["base_url"]):
+                raise BusinessError(422, "更换 Base URL 时请重新输入 API Key，避免向新地址发送旧密钥")
+            key = saved["api_key"]
+        elif kind == "audit" and vision and vision["api_key"] and config_store._same_provider(base, vision["base_url"]):
+            key = vision["api_key"]
     if not key:
         raise BusinessError(422, "请填写此服务的 API Key")
     return base, key
@@ -315,8 +328,10 @@ def list_models(kind: str, payload: ProviderConnectionInput):
 def test_model_config(kind: str, payload: ProviderTestInput):
     base, key = _connection_settings(kind, payload)
     model = payload.model.strip()
+    if kind == "audit" and not model:
+        model = config_store._profile("vision")["model"]
     if not model:
-        raise BusinessError(422, "请填写模型 ID")
+        raise BusinessError(422, "请填写审核模型 ID 或先配置视觉模型" if kind == "audit" else "请填写模型 ID")
     if kind == "agent":
         sub_model = payload.sub_agent_model.strip()
         checks = [("主 Agent", model)]
@@ -335,8 +350,15 @@ def test_model_config(kind: str, payload: ProviderTestInput):
     image = io.BytesIO()
     Image.new("RGB", (64, 64), "white").save(image, format="PNG")
     encoded = base64.b64encode(image.getvalue()).decode("ascii")
-    effort = payload.reasoning_effort or config_store._vision_reasoning_effort()
-    result = _provider_request(base + "/responses", key, "视觉模型连接检查", {
+    if kind == "audit":
+        effort = payload.reasoning_effort or config_store._audit_reasoning_effort() or config_store._vision_reasoning_effort()
+        action = "审核模型连接检查"
+        ok_message = "审核模型连接正常，已接受测试图片。"
+    else:
+        effort = payload.reasoning_effort or config_store._vision_reasoning_effort()
+        action = "视觉模型连接检查"
+        ok_message = "视觉模型连接正常，已接受测试图片。"
+    result = _provider_request(base + "/responses", key, action, {
         "model": model, "store": False, "max_output_tokens": 32,
         "reasoning": {"effort": effort},
         "input": [{"role": "user", "content": [
@@ -345,5 +367,5 @@ def test_model_config(kind: str, payload: ProviderTestInput):
         ]}],
     })
     if not isinstance(result.get("output"), list) or result.get("status") not in {"completed", "incomplete"}:
-        raise BusinessError(502, "视觉模型连接检查失败：服务未返回兼容的 Responses 结果")
-    return {"ok": True, "message": "视觉模型连接正常，已接受测试图片。"}
+        raise BusinessError(502, f"{action}失败：服务未返回兼容的 Responses 结果")
+    return {"ok": True, "message": ok_message}
